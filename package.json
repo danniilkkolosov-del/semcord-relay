@@ -1,0 +1,14 @@
+{
+  "name": "semcord-relay",
+  "version": "1.0.0",
+  "description": "Zero-knowledge E2EE Discord-like signaling, chat relay, binary WSS-443 voice router, and media relay for SemCord",
+  "main": "server.mjs",
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node test.mjs"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

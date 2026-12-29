@@ -1,0 +1,8 @@
+{
+    "version":  "1.0.0",
+    "build":  2,
+    "sha256":  "87801653a0d76df9db53ccdda1d83a4a76354cabda6e7c6245b182dcab44fee0",
+    "sizeBytes":  74661623,
+    "downloadUrl":  "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.0.0/SemCord-Portable-1.0.0.exe",
+    "changelog":  "Admin panel overhaul, camera toggle, v2 backups, chat timestamps, bug fixes"
+}

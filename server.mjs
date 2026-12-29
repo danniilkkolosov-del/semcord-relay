@@ -1,0 +1,2983 @@
+import http from 'node:http';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { WebSocketServer } from 'ws';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PORT = Number(process.env.PORT || 7860);
+const REGION = process.env.SEMCORD_REGION || 'EU-Frankfurt';
+const SERVER_VERSION = '1.0.0';
+const STORE_PATH = process.env.SEMCORD_STORE_PATH || path.join(__dirname, 'data', 'semcord_store.json');
+const MEDIA_DIR = process.env.SEMCORD_MEDIA_DIR || path.join(path.dirname(STORE_PATH), 'media');
+const PUBLIC_WEB_DIR = process.env.PUBLIC_WEB_DIR || (fs.existsSync(path.join(__dirname, 'public', 'index.html')) ? path.join(__dirname, 'public') : '');
+
+const DM_VOICE_MAGIC = 0xa1;
+const ROOM_VOICE_MAGIC = 0xa2;
+const VOICE_HEADER_LEN = 17; // 1B magic + 16B id
+const MAX_VOICE_FRAME_BYTES = 2048;
+const MAX_HISTORY_PER_ROOM = 200;
+const MAX_QUEUE_PER_USER = 250;
+const QUEUE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_MEMBERS_PER_SERVER = 64;
+const MAX_CHANNELS_PER_SERVER = 50;
+const MAX_SERVERS_TOTAL = 1000;
+const MAX_CIPHERTEXT_LEN = 48 * 1024;
+const MAX_RTC_SIGNAL_BYTES = 65536;
+const RECONNECT_GRACE_MS = 25_000;
+const RING_GRACE_MS = 20_000;
+const WS_JSON_RATE_PER_MIN = 360;
+const MAX_WS_PER_IP = 40;
+
+const MEDIA_MAX_BYTES = 2 * 1024 * 1024;
+const MEDIA_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const MEDIA_TOTAL_CAP_BYTES = 150 * 1024 * 1024;
+const MEDIA_CACHE_MAX_BYTES = 12 * 1024 * 1024;
+const MEDIA_USER_DAILY_BYTES = 50 * 1024 * 1024;
+const MEDIA_ID_RE = /^[a-f0-9]{16,32}$/;
+
+const ADMIN_PASSWORD_HASH = String(process.env.ADMIN_PASSWORD_HASH || '').trim();
+const PASSWORD_PRESENT = Boolean(ADMIN_PASSWORD_HASH);
+const ADMIN_USER_ID_ENV = String(process.env.ADMIN_USER_ID || '').trim();
+const ADMIN_SESSION_MS = 180 * 24 * 60 * 60 * 1000;
+const ADMIN_MAX_FAILS = 5;
+const ADMIN_LOCK_MS = 15 * 60 * 1000;
+const RENDER_MONTHLY_LIMIT_BYTES = 100 * 1024 * 1024 * 1024;
+const SERVER_AI_API_KEY = String(process.env.GROQ_API_KEY || process.env.DEFAULT_AI_API_KEY || '').trim();
+const PUBLIC_SELF_URL = String(process.env.RENDER_EXTERNAL_URL || '').trim().replace(/\/+$/, '');
+const SELF_PING_INTERVAL_MS = 10 * 60 * 1000;
+
+const ALLOWED_AI_HOSTS = new Set([
+  'api.groq.com',
+  'openrouter.ai',
+  'api.openai.com',
+  'api.deepseek.com',
+  'generativelanguage.googleapis.com',
+  'api.cerebras.ai',
+  'api.together.xyz',
+]);
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+  '.wasm': 'application/wasm',
+};
+
+const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
+
+// --- Runtime state ---
+const clients = new Map();          // userId -> { ws, userId, tag, x25519Pub, ed25519Pub, displayName, avatarColor, status, customStatus, lastIp, lastSeen }
+const profiles = new Map();         // userId -> profile
+const friendships = new Map();      // pairKey(a,b) -> { a, b, since }
+const pendingFriendInvites = new Map(); // inviteId -> { inviteId, from, to, ts }
+const pendingServerInvites = new Map(); // inviteId -> { inviteId, serverId, serverName, serverIconColor, from, fromName, to, wrappedKeyCt, wrappedKeyNonce, ts }
+const blockedUsers = new Map();     // blockerId -> Set<blockedId>
+const inviteRateBuckets = new Map();// userId -> { count, resetAt }
+const offlineQueue = new Map();     // userId -> Array<{ id, ts, payload }>
+const dmHistory = new Map();        // pairKey "a|b" -> Array<encryptedMsg>
+const dmTimers = new Map();         // "${callId}:${userId}" -> Timeout
+const voiceTimers = new Map();      // "${roomId}:${userId}" -> Timeout
+const activeDmCalls = new Map();    // callId -> { callId, a, b, accepted, createdAt, lastFrameAt }
+const servers = new Map();          // serverId -> { serverId, name, iconColor, ownerId, channels, members: [{userId,role,joinedAt}], bannedUserIds, createdAt, updatedAt }
+const serverInvites = new Map();    // codeId -> { codeId, serverId, createdBy, createdAt, expiresAt, maxUses, uses }
+const channelHistory = new Map();   // `${serverId}:${channelId}` -> Array<encryptedMsg>
+const voiceRooms = new Map();       // roomId -> { roomId, serverId, channelId, participants: Map(userId -> state), updatedAt }
+const ipWsCounts = new Map();
+const aiRateBuckets = new Map();
+
+const mediaIndex = new Map();       // mediaId -> { owner, pending, serverId, isDmVoice, size, createdAt }
+const mediaCache = new Map();       // mediaId -> Buffer (LRU)
+const mediaQuota = new Map();       // userId -> { dayStart, dayBytes }
+let mediaCacheBytes = 0;
+
+const bannedUsers = new Map();      // userId -> { displayName, at }
+const deletedUsers = new Map();     // userId -> { displayName, at }
+const approvedUsers = new Set();
+const pendingDevices = new Map();
+const adminSessions = new Map();    // hash -> { userId, expiresAt, pwdFp }
+const adminFails = new Map();
+const usage = new Map();            // userId -> { mo, dy, call, chat, media, day }
+const serverTraffic = { mo: '', outBytes: 0, inBytes: 0, dy: '', dayOut: 0 };
+let closedMode = false;
+let cameraEnabled = false;
+let adminUserId = ADMIN_USER_ID_ENV;
+let pingSchedule = { enabled: true, startHour: 10, endHour: 3, tzOffsetHours: 7 };
+let lastSelfPingAt = 0;
+let lastSelfPingOk = false;
+let curMonth = '';
+let curDay = '';
+
+const ADMIN_PWD_FP = ADMIN_PASSWORD_HASH
+  ? crypto.createHash('sha256').update(ADMIN_PASSWORD_HASH, 'utf8').digest('hex').slice(0, 12)
+  : '';
+
+// --- Optional Firestore REST Persistence (separate semcord_state / semcord_media!) ---
+let fcmServiceAccount = null;
+let googleAccessToken = null;
+let googleAccessTokenExp = 0;
+let cloudStoreOk = false;
+let saveTimer = null;
+let saveInFlight = false;
+let savePending = false;
+
+function loadServiceAccount() {
+  try {
+    const rawJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+    const rawB64 = process.env.FIREBASE_SERVICE_ACCOUNT_B64;
+    const text = rawJson ? rawJson.trim() : rawB64 ? Buffer.from(rawB64.trim(), 'base64').toString('utf8') : '';
+    if (!text) return null;
+    const parsed = JSON.parse(text);
+    if (parsed?.client_email && parsed?.private_key && parsed?.project_id) {
+      return {
+        projectId: String(parsed.project_id),
+        clientEmail: String(parsed.client_email),
+        privateKey: String(parsed.private_key).replace(/\\n/g, '\n'),
+      };
+    }
+  } catch (err) {
+    console.error('[Firestore] service account parse error:', err?.message);
+  }
+  return null;
+}
+
+fcmServiceAccount = loadServiceAccount();
+
+function base64UrlEncode(input) {
+  const buf = Buffer.isBuffer(input) ? input : Buffer.from(String(input), 'utf8');
+  return buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = 6000) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: ctrl.signal });
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+async function getGoogleToken() {
+  if (!fcmServiceAccount) return null;
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (googleAccessToken && nowSec < googleAccessTokenExp - 120) return googleAccessToken;
+  try {
+    const header = base64UrlEncode(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+    const claims = base64UrlEncode(JSON.stringify({
+      iss: fcmServiceAccount.clientEmail,
+      scope: 'https://www.googleapis.com/auth/datastore',
+      aud: 'https://oauth2.googleapis.com/token',
+      iat: nowSec,
+      exp: nowSec + 3600,
+    }));
+    const signer = crypto.createSign('RSA-SHA256');
+    signer.update(`${header}.${claims}`);
+    signer.end();
+    const jwt = `${header}.${claims}.${base64UrlEncode(signer.sign(fcmServiceAccount.privateKey))}`;
+    const resp = await fetchWithTimeout('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=${encodeURIComponent(jwt)}`,
+    }, 6000);
+    if (!resp.ok) return null;
+    const json = await resp.json();
+    if (json?.access_token) {
+      googleAccessToken = json.access_token;
+      googleAccessTokenExp = nowSec + Number(json.expires_in || 3600);
+      return googleAccessToken;
+    }
+  } catch (err) {
+    console.error('[Firestore] token error:', err?.message);
+  }
+  return null;
+}
+
+function firestoreDocUrl(docName) {
+  return `https://firestore.googleapis.com/v1/projects/${fcmServiceAccount.projectId}/databases/(default)/documents/semcord_state/${docName}`;
+}
+
+function firestoreMediaUrl(mediaId) {
+  return `https://firestore.googleapis.com/v1/projects/${fcmServiceAccount.projectId}/databases/(default)/documents/semcord_media/${mediaId}`;
+}
+
+async function firestoreReadDoc(docName, token) {
+  const resp = await fetchWithTimeout(firestoreDocUrl(docName), {
+    headers: { Authorization: `Bearer ${token}` },
+  }, 6000);
+  if (resp.status === 404) return null;
+  if (!resp.ok) throw new Error(`GET ${docName} HTTP ${resp.status}`);
+  const doc = await resp.json();
+  const str = doc?.fields?.json?.stringValue;
+  return str ? JSON.parse(str) : null;
+}
+
+async function firestoreWriteDoc(docName, obj, token) {
+  const jsonStr = JSON.stringify(obj);
+  if (Buffer.byteLength(jsonStr, 'utf8') > 750 * 1024) {
+    console.warn(`[Firestore] doc ${docName} skipped (>750 KB)`);
+    return;
+  }
+  const resp = await fetchWithTimeout(firestoreDocUrl(docName), {
+    method: 'PATCH',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      fields: {
+        json: { stringValue: jsonStr },
+        updatedAt: { integerValue: String(Date.now()) },
+      },
+    }),
+  }, 8000);
+  if (!resp.ok) throw new Error(`PATCH ${docName} HTTP ${resp.status}`);
+}
+
+// --- Crypto Helpers ---
+function computeExpectedUserId(x25519PubB64, ed25519PubB64) {
+  return crypto.createHash('sha256').update(`${x25519PubB64}:${ed25519PubB64}`, 'utf8').digest('hex').slice(0, 16);
+}
+
+function computeUserTag(userId) {
+  const d = crypto.createHash('sha256').update(`tag:${userId}`, 'utf8').digest();
+  return String(((d[0] << 8) | d[1]) % 9000 + 1000);
+}
+
+function verifyEd25519Signature(ed25519PubB64, message, signatureB64) {
+  try {
+    const rawPub = Buffer.from(ed25519PubB64, 'base64');
+    if (rawPub.length !== 32) return false;
+    const pubKey = crypto.createPublicKey({
+      key: Buffer.concat([ED25519_SPKI_PREFIX, rawPub]),
+      format: 'der',
+      type: 'spki',
+    });
+    const sig = Buffer.from(signatureB64, 'base64');
+    return crypto.verify(null, Buffer.from(message, 'utf8'), pubKey, sig);
+  } catch {
+    return false;
+  }
+}
+
+function verifyUserSignature(userId, message, signatureB64) {
+  const edPub = profiles.get(userId)?.ed25519Pub || clients.get(userId)?.ed25519Pub || '';
+  if (!edPub || !signatureB64) return false;
+  return verifyEd25519Signature(edPub, message, signatureB64);
+}
+
+function verifyAdminPassword(password) {
+  return new Promise((resolve) => {
+    try {
+      const parts = ADMIN_PASSWORD_HASH.split('$');
+      if (parts.length !== 4 || parts[0] !== 'pbkdf2-sha256') return resolve(false);
+      const iter = Number(parts[1]);
+      const salt = Buffer.from(parts[2], 'base64');
+      const expected = Buffer.from(parts[3], 'base64');
+      if (!iter || iter < 10000 || !salt.length || !expected.length) return resolve(false);
+      crypto.pbkdf2(String(password || ''), salt, iter, expected.length, 'sha256', (err, derived) => {
+        if (err) return resolve(false);
+        resolve(derived.length === expected.length && crypto.timingSafeEqual(derived, expected));
+      });
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+function hashAdminToken(raw) {
+  return 'h:' + crypto.createHash('sha256').update(String(raw || ''), 'utf8').digest('hex');
+}
+
+function refreshDateKeys(now = Date.now()) {
+  const iso = new Date(now).toISOString();
+  curMonth = iso.slice(0, 7);
+  curDay = iso.slice(0, 10);
+  if (serverTraffic.mo !== curMonth) {
+    serverTraffic.mo = curMonth;
+    serverTraffic.outBytes = 0;
+    serverTraffic.inBytes = 0;
+  }
+  if (serverTraffic.dy !== curDay) {
+    serverTraffic.dy = curDay;
+    serverTraffic.dayOut = 0;
+  }
+}
+refreshDateKeys();
+
+function addUsage(userId, kind, bytes) {
+  if (!userId || !bytes) return;
+  let u = usage.get(userId);
+  if (!u) {
+    u = { mo: curMonth, dy: curDay, call: 0, chat: 0, media: 0, day: 0 };
+    usage.set(userId, u);
+  }
+  if (u.mo !== curMonth) { u.mo = curMonth; u.call = 0; u.chat = 0; u.media = 0; }
+  if (u.dy !== curDay) { u.dy = curDay; u.day = 0; }
+  u[kind] = (u[kind] || 0) + bytes;
+  u.day += bytes;
+}
+
+function addServerOut(bytes) {
+  serverTraffic.outBytes += bytes;
+  serverTraffic.dayOut += bytes;
+}
+
+function clampHour(v, fb) {
+  const n = Math.floor(Number(v));
+  return Number.isFinite(n) ? ((n % 24) + 24) % 24 : fb;
+}
+
+function isInsidePingWindow(nowMs = Date.now(), sched = pingSchedule) {
+  if (!sched?.enabled) return false;
+  const tz = Math.max(-12, Math.min(14, Math.floor(Number(sched.tzOffsetHours ?? 7))));
+  const start = clampHour(sched.startHour, 10);
+  const end = clampHour(sched.endHour, 3);
+  if (start === end) return true;
+  const localHour = ((new Date(nowMs).getUTCHours() + tz) % 24 + 24) % 24;
+  return start < end ? (localHour >= start && localHour < end) : (localHour >= start || localHour < end);
+}
+
+function getClientIp(req) {
+  const direct = String(req?.headers?.['cf-connecting-ip'] || req?.headers?.['x-render-client-ip'] || '').trim().replace(/^::ffff:/, '').slice(0, 64);
+  if (direct) return direct;
+  const xff = String(req?.headers?.['x-forwarded-for'] || '');
+  if (xff) {
+    const first = xff.split(',')[0].trim().replace(/^::ffff:/, '');
+    if (first) return first.slice(0, 64);
+  }
+  return String(req?.socket?.remoteAddress || '').trim().replace(/^::ffff:/, '').slice(0, 64);
+}
+
+function isAccessAllowed(userId) {
+  if (!userId || bannedUsers.has(userId) || deletedUsers.has(userId)) return false;
+  if (!closedMode) return true;
+  return userId === adminUserId || approvedUsers.has(userId);
+}
+
+function randomHex(byteLen = 8) {
+  return crypto.randomBytes(byteLen).toString('hex');
+}
+
+function pairKey(a, b) {
+  return a <= b ? `${a}|${b}` : `${b}|${a}`;
+}
+
+function sendJson(ws, obj) {
+  if (!ws || ws.readyState !== 1) return false;
+  const str = JSON.stringify(obj);
+  ws.send(str);
+  addServerOut(Buffer.byteLength(str, 'utf8'));
+  return true;
+}
+
+function sendHttpJson(res, status, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, X-User-Id, X-Ts, X-Signature, X-Admin-Token, X-AI-Api-Key, X-Media-Id, X-Server-Id, X-To-Peer, X-Dm-Voice',
+  });
+  res.end(body);
+}
+
+function readRawBody(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        reject(new Error('Body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+async function readJsonBody(req, maxBytes = 64 * 1024) {
+  const raw = await readRawBody(req, maxBytes);
+  if (!raw.length) return {};
+  return JSON.parse(raw.toString('utf8'));
+}
+
+// --- Media Helpers ---
+function mediaCachePut(id, buf) {
+  if (mediaCache.has(id)) mediaCache.delete(id);
+  mediaCache.set(id, buf);
+  mediaCacheBytes += buf.length;
+  while (mediaCacheBytes > MEDIA_CACHE_MAX_BYTES && mediaCache.size > 0) {
+    const [oldId, oldBuf] = mediaCache.entries().next().value;
+    mediaCache.delete(oldId);
+    mediaCacheBytes -= oldBuf.length;
+  }
+}
+
+function mediaTotalBytes() {
+  let total = 0;
+  for (const m of mediaIndex.values()) total += m.size || 0;
+  return total;
+}
+
+async function storeMediaBlob(mediaId, buf, owner) {
+  if (fcmServiceAccount) {
+    const token = await getGoogleToken();
+    if (token) {
+      const resp = await fetchWithTimeout(firestoreMediaUrl(mediaId), {
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fields: {
+            data: { bytesValue: buf.toString('base64') },
+            owner: { stringValue: owner },
+            createdAt: { integerValue: String(Date.now()) },
+          },
+        }),
+      }, 15000);
+      if (!resp.ok) throw new Error(`Firestore media PUT HTTP ${resp.status}`);
+      mediaCachePut(mediaId, buf);
+      return;
+    }
+  }
+  fs.mkdirSync(MEDIA_DIR, { recursive: true });
+  fs.writeFileSync(path.join(MEDIA_DIR, mediaId), buf);
+  mediaCachePut(mediaId, buf);
+}
+
+async function loadMediaBlob(mediaId) {
+  const cached = mediaCache.get(mediaId);
+  if (cached) {
+    mediaCache.delete(mediaId);
+    mediaCache.set(mediaId, cached);
+    return cached;
+  }
+  const diskPath = path.join(MEDIA_DIR, mediaId);
+  if (fs.existsSync(diskPath)) {
+    const buf = fs.readFileSync(diskPath);
+    mediaCachePut(mediaId, buf);
+    return buf;
+  }
+  if (fcmServiceAccount) {
+    const token = await getGoogleToken();
+    if (token) {
+      const resp = await fetchWithTimeout(firestoreMediaUrl(mediaId), {
+        headers: { Authorization: `Bearer ${token}` },
+      }, 12000);
+      if (resp.status === 404) return null;
+      if (!resp.ok) throw new Error(`Firestore media GET HTTP ${resp.status}`);
+      const doc = await resp.json();
+      const b64 = doc?.fields?.data?.bytesValue;
+      if (b64) {
+        const buf = Buffer.from(b64, 'base64');
+        mediaCachePut(mediaId, buf);
+        return buf;
+      }
+    }
+  }
+  return null;
+}
+
+function removeMediaBlob(mediaId) {
+  mediaIndex.delete(mediaId);
+  const cached = mediaCache.get(mediaId);
+  if (cached) {
+    mediaCache.delete(mediaId);
+    mediaCacheBytes -= cached.length;
+  }
+  const diskPath = path.join(MEDIA_DIR, mediaId);
+  try { if (fs.existsSync(diskPath)) fs.unlinkSync(diskPath); } catch {}
+  if (fcmServiceAccount) {
+    getGoogleToken()
+      .then((tok) => tok ? fetchWithTimeout(firestoreMediaUrl(mediaId), { method: 'DELETE', headers: { Authorization: `Bearer ${tok}` } }, 8000) : null)
+      .catch(() => {});
+  }
+}
+
+function makeRoomForMedia(size) {
+  let total = mediaTotalBytes();
+  if (total + size <= MEDIA_TOTAL_CAP_BYTES) return;
+  const oldest = Array.from(mediaIndex.entries()).sort((a, b) => (a[1].createdAt || 0) - (b[1].createdAt || 0));
+  for (const [id, meta] of oldest) {
+    if (total + size <= MEDIA_TOTAL_CAP_BYTES) break;
+    total -= meta.size || 0;
+    removeMediaBlob(id);
+  }
+}
+
+// --- Persistence ---
+function exportSnapshot() {
+  return {
+    profiles: Object.fromEntries(profiles),
+    friendships: Object.fromEntries(friendships),
+    pendingFriendInvites: Object.fromEntries(pendingFriendInvites),
+    pendingServerInvites: Object.fromEntries(pendingServerInvites),
+    blockedUsers: Object.fromEntries(Array.from(blockedUsers.entries()).map(([k, s]) => [k, Array.from(s)])),
+    offlineQueue: Object.fromEntries(offlineQueue),
+    dmHistory: Object.fromEntries(dmHistory),
+    servers: Object.fromEntries(servers),
+    serverInvites: Object.fromEntries(serverInvites),
+    channelHistory: Object.fromEntries(channelHistory),
+    mediaIndex: Object.fromEntries(mediaIndex),
+    admin: {
+      adminUserId,
+      closedMode,
+      cameraEnabled,
+      bannedUsers: Object.fromEntries(bannedUsers),
+      deletedUsers: Object.fromEntries(deletedUsers),
+      approvedUsers: Array.from(approvedUsers),
+      pendingDevices: Object.fromEntries(pendingDevices),
+      adminSessions: Object.fromEntries(adminSessions),
+      usage: Object.fromEntries(usage),
+      serverTraffic,
+      pingSchedule,
+    },
+  };
+}
+
+function applySnapshot(snap) {
+  if (!snap || typeof snap !== 'object') return;
+  const loadMap = (target, src) => {
+    if (!src || typeof src !== 'object') return;
+    target.clear();
+    for (const [k, v] of Object.entries(src)) target.set(k, v);
+  };
+  loadMap(profiles, snap.profiles);
+  loadMap(friendships, snap.friendships);
+  loadMap(pendingFriendInvites, snap.pendingFriendInvites);
+  loadMap(pendingServerInvites, snap.pendingServerInvites);
+  blockedUsers.clear();
+  if (snap.blockedUsers && typeof snap.blockedUsers === 'object') {
+    for (const [k, arr] of Object.entries(snap.blockedUsers)) {
+      if (Array.isArray(arr) && arr.length) blockedUsers.set(k, new Set(arr.map(String)));
+    }
+  }
+  loadMap(offlineQueue, snap.offlineQueue);
+  loadMap(dmHistory, snap.dmHistory);
+  loadMap(servers, snap.servers);
+  loadMap(serverInvites, snap.serverInvites);
+  loadMap(channelHistory, snap.channelHistory);
+  loadMap(mediaIndex, snap.mediaIndex);
+  if (snap.admin && typeof snap.admin === 'object') {
+    if (!ADMIN_USER_ID_ENV && snap.admin.adminUserId) {
+      adminUserId = String(snap.admin.adminUserId);
+    }
+    closedMode = Boolean(snap.admin.closedMode);
+    cameraEnabled = Boolean(snap.admin.cameraEnabled);
+    loadMap(bannedUsers, snap.admin.bannedUsers);
+    loadMap(deletedUsers, snap.admin.deletedUsers);
+    approvedUsers.clear();
+    for (const u of snap.admin.approvedUsers || []) approvedUsers.add(String(u));
+    loadMap(pendingDevices, snap.admin.pendingDevices);
+    loadMap(adminSessions, snap.admin.adminSessions);
+    loadMap(usage, snap.admin.usage);
+    if (snap.admin.serverTraffic) Object.assign(serverTraffic, snap.admin.serverTraffic);
+    if (snap.admin.pingSchedule) Object.assign(pingSchedule, snap.admin.pingSchedule);
+  }
+}
+
+function loadLocalStore() {
+  try {
+    if (!fs.existsSync(STORE_PATH)) return;
+    const raw = fs.readFileSync(STORE_PATH, 'utf8');
+    applySnapshot(JSON.parse(raw));
+  } catch (err) {
+    console.error('[Store] load error:', err?.message);
+  }
+}
+
+function saveLocalStore() {
+  try {
+    const dir = path.dirname(STORE_PATH);
+    fs.mkdirSync(dir, { recursive: true });
+    const tmp = `${STORE_PATH}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(exportSnapshot()), 'utf8');
+    fs.renameSync(tmp, STORE_PATH);
+  } catch (err) {
+    console.error('[Store] save error:', err?.message);
+  }
+}
+
+async function loadCloudStore() {
+  if (!fcmServiceAccount) return;
+  const tok = await getGoogleToken();
+  if (!tok) return;
+  try {
+    const [core, srv, hist, med, adm] = await Promise.all([
+      firestoreReadDoc('core', tok),
+      firestoreReadDoc('servers', tok),
+      firestoreReadDoc('history', tok),
+      firestoreReadDoc('media', tok),
+      firestoreReadDoc('admin', tok),
+    ]);
+    applySnapshot({
+      profiles: core?.profiles,
+      friendships: core?.friendships,
+      pendingFriendInvites: core?.pendingFriendInvites,
+      blockedUsers: core?.blockedUsers,
+      offlineQueue: core?.offlineQueue,
+      servers: srv?.servers,
+      serverInvites: srv?.serverInvites,
+      pendingServerInvites: srv?.pendingServerInvites,
+      dmHistory: hist?.dmHistory,
+      channelHistory: hist?.channelHistory,
+      mediaIndex: med?.mediaIndex,
+      admin: adm,
+    });
+    cloudStoreOk = true;
+  } catch (err) {
+    console.error('[Firestore] load error:', err?.message);
+  }
+}
+
+async function saveCloudStore() {
+  if (!fcmServiceAccount) return;
+  if (saveInFlight) { savePending = true; return; }
+  saveInFlight = true;
+  try {
+    const tok = await getGoogleToken();
+    if (!tok) return;
+    const snap = exportSnapshot();
+    await Promise.all([
+      firestoreWriteDoc('core', {
+        profiles: snap.profiles,
+        friendships: snap.friendships,
+        pendingFriendInvites: snap.pendingFriendInvites,
+        blockedUsers: snap.blockedUsers,
+        offlineQueue: snap.offlineQueue,
+      }, tok),
+      firestoreWriteDoc('servers', {
+        servers: snap.servers,
+        serverInvites: snap.serverInvites,
+        pendingServerInvites: snap.pendingServerInvites,
+      }, tok),
+      firestoreWriteDoc('history', { dmHistory: snap.dmHistory, channelHistory: snap.channelHistory }, tok),
+      firestoreWriteDoc('media', { mediaIndex: snap.mediaIndex }, tok),
+      firestoreWriteDoc('admin', snap.admin, tok),
+    ]);
+    cloudStoreOk = true;
+  } catch (err) {
+    console.error('[Firestore] save error:', err?.message);
+    cloudStoreOk = false;
+  } finally {
+    saveInFlight = false;
+    if (savePending) {
+      savePending = false;
+      saveCloudStore();
+    }
+  }
+}
+
+function scheduleSave() {
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    saveLocalStore();
+    if (fcmServiceAccount) saveCloudStore();
+  }, 800);
+}
+
+// --- Serializers & Presence ---
+function getPublicUserStatus(userId) {
+  const live = clients.get(userId);
+  if (!live || live.ws.readyState !== 1) return 'offline';
+  return live.status === 'invisible' ? 'offline' : (live.status || 'online');
+}
+
+function serializeMember(m) {
+  const prof = profiles.get(m.userId) || {};
+  const live = clients.get(m.userId);
+  return {
+    userId: m.userId,
+    displayName: live?.displayName || prof.displayName || 'Участник',
+    tag: prof.tag || computeUserTag(m.userId),
+    avatarColor: live?.avatarColor || prof.avatarColor || '#5865F2',
+    role: m.role || 'member',
+    status: getPublicUserStatus(m.userId),
+    customStatus: live?.customStatus ?? prof.customStatus ?? '',
+    lastSeenAt: live ? Date.now() : Number(prof.updatedAt || 0),
+    x25519PubB64: prof.x25519Pub || '',
+    ed25519PubB64: prof.ed25519Pub || '',
+  };
+}
+
+function serializeServer(srv) {
+  return {
+    serverId: srv.serverId,
+    name: srv.name,
+    iconColor: srv.iconColor || '#5865F2',
+    ownerId: srv.ownerId,
+    channels: [...srv.channels].sort((a, b) => (a.position || 0) - (b.position || 0)),
+    members: srv.members.map(serializeMember),
+    bannedUserIds: srv.bannedUserIds || [],
+    createdAt: srv.createdAt,
+    updatedAt: srv.updatedAt,
+  };
+}
+
+function serializeVoiceRoom(room) {
+  return {
+    roomId: room.roomId,
+    serverId: room.serverId,
+    channelId: room.channelId,
+    participants: Array.from(room.participants.values()),
+    updatedAt: room.updatedAt,
+  };
+}
+
+function broadcastToServer(serverId, payload, excludeUserId = null) {
+  const srv = servers.get(serverId);
+  if (!srv) return;
+  for (const m of srv.members) {
+    if (m.userId === excludeUserId) continue;
+    const live = clients.get(m.userId);
+    if (live && live.ws.readyState === 1) sendJson(live.ws, payload);
+  }
+}
+
+function broadcastGlobal(payload) {
+  for (const live of clients.values()) {
+    if (live && live.ws.readyState === 1) sendJson(live.ws, payload);
+  }
+}
+
+function isUserInVoice(userId) {
+  for (const room of voiceRooms.values()) {
+    if (room.participants.has(userId)) return true;
+  }
+  for (const s of activeDmCalls.values()) {
+    if (s.a === userId || s.b === userId) return true;
+  }
+  return false;
+}
+
+function clearVoiceRoomAndNotify(roomId, reason = 'room_closed') {
+  const room = voiceRooms.get(roomId);
+  if (!room) return;
+  for (const [k, t] of voiceTimers.entries()) {
+    if (k.startsWith(`${roomId}:`)) { clearTimeout(t); voiceTimers.delete(k); }
+  }
+  for (const uid of room.participants.keys()) {
+    const live = clients.get(uid);
+    if (live && live.ws.readyState === 1) sendJson(live.ws, { type: 'voice_kicked', roomId, reason });
+  }
+  voiceRooms.delete(roomId);
+}
+
+function enqueueOrDeliver(userId, payload, queueIfOffline = false) {
+  const live = clients.get(userId);
+  if (live && live.ws.readyState === 1) {
+    sendJson(live.ws, payload);
+    return { deliveredOnline: true };
+  }
+  if (queueIfOffline) {
+    const queueId = randomHex(8);
+    const list = offlineQueue.get(userId) || [];
+    list.push({ id: queueId, ts: Date.now(), payload });
+    if (list.length > MAX_QUEUE_PER_USER) list.splice(0, list.length - MAX_QUEUE_PER_USER);
+    offlineQueue.set(userId, list);
+    scheduleSave();
+    return { deliveredOnline: false, queueId };
+  }
+  return { deliveredOnline: false };
+}
+
+function flushOfflineQueue(userId, ws) {
+  const list = offlineQueue.get(userId);
+  if (!list?.length) return;
+  for (const item of list) {
+    sendJson(ws, { ...item.payload, queueId: item.id });
+  }
+}
+
+function ackQueuedItem(userId, queueId, msgId) {
+  const list = offlineQueue.get(userId);
+  if (!list?.length) return;
+  const next = list.filter((it) => {
+    if (queueId && it.id === queueId) return false;
+    if (msgId && it.payload?.msgId === msgId) return false;
+    return true;
+  });
+  if (next.length === 0) offlineQueue.delete(userId);
+  else offlineQueue.set(userId, next);
+  scheduleSave();
+}
+
+function appendHistory(map, key, item) {
+  const list = map.get(key) || [];
+  list.push(item);
+  if (list.length > MAX_HISTORY_PER_ROOM) list.splice(0, list.length - MAX_HISTORY_PER_ROOM);
+  map.set(key, list);
+  scheduleSave();
+}
+
+function clearDmTimer(callId, userId) {
+  const k = `${callId}:${userId}`;
+  const t = dmTimers.get(k);
+  if (t) { clearTimeout(t); dmTimers.delete(k); }
+}
+
+function clearAllDmTimers(callId) {
+  for (const [k, t] of dmTimers.entries()) {
+    if (k.startsWith(`${callId}:`)) { clearTimeout(t); dmTimers.delete(k); }
+  }
+}
+
+function clearVoiceTimer(roomId, userId) {
+  const k = `${roomId}:${userId}`;
+  const t = voiceTimers.get(k);
+  if (t) { clearTimeout(t); voiceTimers.delete(k); }
+}
+
+function removeUserFromVoiceRoom(roomId, userId) {
+  const room = voiceRooms.get(roomId);
+  if (!room || !room.participants.has(userId)) return;
+  clearVoiceTimer(roomId, userId);
+  room.participants.delete(userId);
+  room.updatedAt = Date.now();
+  if (room.participants.size === 0) {
+    voiceRooms.delete(roomId);
+  }
+  broadcastToServer(room.serverId, {
+    type: 'voice_room_state',
+    room: {
+      roomId: room.roomId,
+      serverId: room.serverId,
+      channelId: room.channelId,
+      participants: Array.from(room.participants.values()),
+      updatedAt: room.updatedAt,
+    },
+  });
+}
+
+function removeUserFromAllVoiceRooms(userId) {
+  for (const [roomId, room] of Array.from(voiceRooms.entries())) {
+    if (room.participants.has(userId)) removeUserFromVoiceRoom(roomId, userId);
+  }
+}
+
+function getMemberRole(srv, userId) {
+  if (!srv) return null;
+  if (srv.ownerId === userId) return 'owner';
+  return srv.members.find((m) => m.userId === userId)?.role || null;
+}
+
+function canManageServer(role) {
+  return role === 'owner' || role === 'admin';
+}
+
+function canModerate(role) {
+  return role === 'owner' || role === 'admin' || role === 'moderator';
+}
+
+function areFriends(a, b) {
+  if (!a || !b || a === b) return false;
+  return friendships.has(pairKey(a, b));
+}
+
+function isBlockedBy(blocker, target) {
+  if (!blocker || !target) return false;
+  return Boolean(blockedUsers.get(blocker)?.has(target));
+}
+
+function isBlockedEither(a, b) {
+  return isBlockedBy(a, b) || isBlockedBy(b, a);
+}
+
+function checkInviteRate(userId) {
+  const now = Date.now();
+  const b = inviteRateBuckets.get(userId);
+  if (!b || now > b.resetAt) {
+    inviteRateBuckets.set(userId, { count: 1, resetAt: now + 3600_000 });
+    return true;
+  }
+  if (b.count >= 25) return false;
+  b.count++;
+  return true;
+}
+
+function serializePeerAsFriend(uid, since = Date.now()) {
+  const prof = profiles.get(uid) || {};
+  const live = clients.get(uid);
+  return {
+    userId: uid,
+    tag: prof.tag || computeUserTag(uid),
+    displayName: live?.displayName || prof.displayName || 'Контакт',
+    avatarColor: live?.avatarColor || prof.avatarColor || '#5865F2',
+    customStatus: live?.customStatus ?? prof.customStatus ?? '',
+    x25519PubB64: prof.x25519Pub || live?.x25519Pub || '',
+    ed25519PubB64: prof.ed25519Pub || live?.ed25519Pub || '',
+    status: getPublicUserStatus(uid),
+    lastSeenAt: live ? Date.now() : Number(prof.updatedAt || 0),
+    addedAt: Number(since || Date.now()),
+  };
+}
+
+function getUserFriends(userId) {
+  const list = [];
+  for (const f of friendships.values()) {
+    if (f.a !== userId && f.b !== userId) continue;
+    const peerId = f.a === userId ? f.b : f.a;
+    if (!profiles.has(peerId)) continue;
+    list.push(serializePeerAsFriend(peerId, f.since));
+  }
+  return list;
+}
+
+function getIncomingFriendInvites(userId) {
+  const list = [];
+  for (const inv of pendingFriendInvites.values()) {
+    if (inv.to !== userId) continue;
+    const prof = profiles.get(inv.from);
+    if (!prof) continue;
+    const live = clients.get(inv.from);
+    list.push({
+      inviteId: inv.inviteId,
+      from: inv.from,
+      fromName: live?.displayName || prof.displayName || 'Пользователь',
+      fromTag: prof.tag || computeUserTag(inv.from),
+      fromAvatarColor: live?.avatarColor || prof.avatarColor || '#5865F2',
+      fromX25519Pub: prof.x25519Pub || '',
+      fromEd25519Pub: prof.ed25519Pub || '',
+      ts: inv.ts,
+    });
+  }
+  return list;
+}
+
+function getOutgoingFriendInvites(userId) {
+  const list = [];
+  for (const inv of pendingFriendInvites.values()) {
+    if (inv.from !== userId) continue;
+    const prof = profiles.get(inv.to);
+    if (!prof) continue;
+    const live = clients.get(inv.to);
+    list.push({
+      inviteId: inv.inviteId,
+      to: inv.to,
+      toName: live?.displayName || prof.displayName || 'Пользователь',
+      toTag: prof.tag || computeUserTag(inv.to),
+      toAvatarColor: live?.avatarColor || prof.avatarColor || '#5865F2',
+      ts: inv.ts,
+    });
+  }
+  return list;
+}
+
+function getPendingServerInvitesFor(userId) {
+  const list = [];
+  for (const inv of pendingServerInvites.values()) {
+    if (inv.to !== userId) continue;
+    const srv = servers.get(inv.serverId);
+    if (!srv) continue;
+    list.push({ ...inv, serverName: srv.name, serverIconColor: srv.iconColor || '#5865F2' });
+  }
+  return list;
+}
+
+function endDmCallsBetween(a, b, reason = 'peer_disconnected') {
+  for (const [cid, s] of Array.from(activeDmCalls.entries())) {
+    if (!((s.a === a && s.b === b) || (s.a === b && s.b === a))) continue;
+    clearAllDmTimers(cid);
+    activeDmCalls.delete(cid);
+    enqueueOrDeliver(a, { type: 'call_hangup', callId: cid, from: b, reason, ts: Date.now() });
+    enqueueOrDeliver(b, { type: 'call_hangup', callId: cid, from: a, reason, ts: Date.now() });
+  }
+}
+
+function broadcastPresence(userId) {
+  const status = getPublicUserStatus(userId);
+  const live = clients.get(userId);
+  const prof = profiles.get(userId);
+  const customStatus = live?.customStatus ?? prof?.customStatus ?? '';
+  const payload = {
+    type: 'presence_update',
+    userId,
+    status,
+    customStatus,
+    lastSeenAt: Date.now(),
+  };
+  const notified = new Set([userId]);
+  for (const srv of servers.values()) {
+    if (!srv.members.some((m) => m.userId === userId)) continue;
+    for (const m of srv.members) {
+      if (notified.has(m.userId)) continue;
+      notified.add(m.userId);
+      const target = clients.get(m.userId);
+      if (target && target.ws.readyState === 1) sendJson(target.ws, payload);
+    }
+  }
+  for (const f of friendships.values()) {
+    if (f.a !== userId && f.b !== userId) continue;
+    const peerId = f.a === userId ? f.b : f.a;
+    if (notified.has(peerId)) continue;
+    notified.add(peerId);
+    const target = clients.get(peerId);
+    if (target && target.ws.readyState === 1) sendJson(target.ws, payload);
+  }
+}
+
+function buildAdminStats() {
+  const now = Date.now();
+  refreshDateKeys(now);
+  const serverCountByUser = new Map();
+  const serverSummaries = [];
+  for (const srv of servers.values()) {
+    for (const m of srv.members) {
+      serverCountByUser.set(m.userId, (serverCountByUser.get(m.userId) || 0) + 1);
+    }
+    if (serverSummaries.length < 100) {
+      serverSummaries.push({
+        serverId: srv.serverId,
+        name: srv.name,
+        ownerId: srv.ownerId,
+        memberCount: srv.members.length,
+        channelCount: srv.channels.length,
+        members: srv.members.map((m) => {
+          const prof = profiles.get(m.userId) || {};
+          const live = clients.get(m.userId);
+          return {
+            userId: m.userId,
+            displayName: live?.displayName || prof.displayName || 'Участник',
+            role: srv.ownerId === m.userId ? 'owner' : (m.role || 'member'),
+            online: Boolean(live && live.ws.readyState === 1),
+          };
+        }),
+      });
+    }
+  }
+  const ids = new Set([...profiles.keys(), ...bannedUsers.keys()]);
+  const devices = [];
+  for (const uid of ids) {
+    const prof = profiles.get(uid) || {};
+    const live = clients.get(uid);
+    const u = usage.get(uid);
+    const sameMo = u && u.mo === curMonth;
+    const call = sameMo ? u.call : 0;
+    const chat = sameMo ? u.chat : 0;
+    const media = sameMo ? u.media : 0;
+    devices.push({
+      userId: uid,
+      displayName: live?.displayName || prof.displayName || bannedUsers.get(uid)?.displayName || 'Устройство',
+      tag: prof.tag || computeUserTag(uid),
+      appVersion: prof.appVersion || '',
+      osVersion: prof.osVersion || '',
+      lastIp: live?.lastIp || prof.lastIp || '',
+      online: Boolean(live && live.ws.readyState === 1),
+      lastSeenAt: live ? now : Number(prof.updatedAt || 0),
+      banned: bannedUsers.has(uid),
+      approved: !closedMode || uid === adminUserId || approvedUsers.has(uid),
+      isAdmin: Boolean(adminUserId && uid === adminUserId),
+      monthBytes: call + chat + media,
+      callBytes: call,
+      chatBytes: chat,
+      mediaBytes: media,
+      todayBytes: u && u.dy === curDay ? u.day : 0,
+      inVoice: isUserInVoice(uid),
+      serversCount: serverCountByUser.get(uid) || 0,
+    });
+  }
+  devices.sort((a, b) => (Number(b.online) - Number(a.online)) || (b.monthBytes - a.monthBytes));
+  return {
+    ok: true,
+    server: {
+      version: SERVER_VERSION,
+      region: REGION,
+      uptimeSec: Math.floor(process.uptime()),
+      month: curMonth,
+      monthOutBytes: serverTraffic.outBytes,
+      monthInBytes: serverTraffic.inBytes,
+      todayOutBytes: serverTraffic.dayOut,
+      monthlyLimitBytes: RENDER_MONTHLY_LIMIT_BYTES,
+      onlineUsers: clients.size,
+      devicesTotal: profiles.size,
+      serversTotal: servers.size,
+      activeDmCalls: activeDmCalls.size,
+      activeVoiceRooms: voiceRooms.size,
+      mediaCount: mediaIndex.size,
+      mediaBytes: mediaTotalBytes(),
+      mediaCapBytes: MEDIA_TOTAL_CAP_BYTES,
+      cloudStoreOk,
+      closedMode,
+      cameraEnabled,
+      pingSchedule: {
+        enabled: Boolean(pingSchedule.enabled),
+        startHour: clampHour(pingSchedule.startHour, 10),
+        endHour: clampHour(pingSchedule.endHour, 3),
+        tzOffsetHours: Math.max(-12, Math.min(14, Math.floor(Number(pingSchedule.tzOffsetHours ?? 7)))),
+        inWindowNow: isInsidePingWindow(now, pingSchedule),
+        lastPingAt: lastSelfPingAt,
+        lastPingOk: lastSelfPingOk,
+        hasPublicUrl: Boolean(PUBLIC_SELF_URL),
+      },
+    },
+    devices: devices.slice(0, 300),
+    servers: serverSummaries,
+    pending: Array.from(pendingDevices.values()).slice(0, 50),
+    ts: now,
+  };
+}
+
+function isValidAdminSession(req) {
+  const tok = String(req.headers['x-admin-token'] || '').trim();
+  if (!tok) return false;
+  const key = hashAdminToken(tok);
+  const s = adminSessions.get(key);
+  if (!s) return false;
+  if (Date.now() > s.expiresAt || (ADMIN_PWD_FP && s.pwdFp !== ADMIN_PWD_FP)) {
+    adminSessions.delete(key);
+    scheduleSave();
+    return false;
+  }
+  return s.userId === adminUserId;
+}
+
+function isAdminLocked(key) {
+  const f = adminFails.get(key);
+  return Boolean(f && f.count >= ADMIN_MAX_FAILS && Date.now() < f.until);
+}
+
+function registerAdminFail(key) {
+  const now = Date.now();
+  const f = adminFails.get(key);
+  if (!f || now > f.until) adminFails.set(key, { count: 1, until: now + ADMIN_LOCK_MS });
+  else f.count++;
+}
+
+function kickUserFromVoiceAndCalls(userId, reason = 'admin_kicked') {
+  if (!userId) return;
+  for (const [roomId, room] of Array.from(voiceRooms.entries())) {
+    if (!room.participants.has(userId)) continue;
+    const live = clients.get(userId);
+    if (live && live.ws.readyState === 1) sendJson(live.ws, { type: 'voice_kicked', roomId, reason });
+    removeUserFromVoiceRoom(roomId, userId);
+  }
+  for (const [cid, s] of Array.from(activeDmCalls.entries())) {
+    if (s.a !== userId && s.b !== userId) continue;
+    const peerId = s.a === userId ? s.b : s.a;
+    clearAllDmTimers(cid);
+    activeDmCalls.delete(cid);
+    const liveUser = clients.get(userId);
+    if (liveUser && liveUser.ws.readyState === 1) sendJson(liveUser.ws, { type: 'call_hangup', callId: cid, from: peerId, reason, ts: Date.now() });
+    enqueueOrDeliver(peerId, { type: 'call_hangup', callId: cid, from: userId, reason: 'peer_disconnected', ts: Date.now() });
+  }
+}
+
+function promoteServerOwner(srv) {
+  const rank = { admin: 0, moderator: 1, member: 2 };
+  const sorted = [...srv.members].sort((a, b) => (rank[a.role] ?? 2) - (rank[b.role] ?? 2));
+  if (sorted[0]) {
+    srv.ownerId = sorted[0].userId;
+    sorted[0].role = 'owner';
+  }
+}
+
+function cleanupServerResources(srv) {
+  for (const ch of srv.channels) {
+    if (ch.voiceRoomId) clearVoiceRoomAndNotify(ch.voiceRoomId, 'room_closed');
+    channelHistory.delete(`${srv.serverId}:${ch.channelId}`);
+  }
+  for (const [code, inv] of Array.from(serverInvites.entries())) {
+    if (inv.serverId === srv.serverId) serverInvites.delete(code);
+  }
+  for (const [iid, inv] of Array.from(pendingServerInvites.entries())) {
+    if (inv.serverId === srv.serverId) pendingServerInvites.delete(iid);
+  }
+}
+
+function kickUserFromAllServers(userId) {
+  if (!userId) return;
+  kickUserFromVoiceAndCalls(userId, 'admin_kicked');
+  for (const srv of Array.from(servers.values())) {
+    if (!srv.members.some((m) => m.userId === userId)) continue;
+    srv.members = srv.members.filter((m) => m.userId !== userId);
+    if (srv.members.length === 0) {
+      cleanupServerResources(srv);
+      servers.delete(srv.serverId);
+      enqueueOrDeliver(userId, { type: 'server_kicked', serverId: srv.serverId, banned: false });
+    } else {
+      if (srv.ownerId === userId) promoteServerOwner(srv);
+      srv.updatedAt = Date.now();
+      enqueueOrDeliver(userId, { type: 'server_kicked', serverId: srv.serverId, banned: false });
+      broadcastToServer(srv.serverId, { type: 'server_updated', server: serializeServer(srv) });
+    }
+  }
+}
+
+function deleteUserProfile(userId) {
+  if (!userId || userId === adminUserId) return false;
+  const prof = profiles.get(userId);
+  const live = clients.get(userId);
+  const displayName = live?.displayName || prof?.displayName || bannedUsers.get(userId)?.displayName || 'Устройство';
+  deletedUsers.set(userId, { displayName, at: Date.now() });
+  if (deletedUsers.size > 5000) {
+    const oldest = Array.from(deletedUsers.entries()).sort((a, b) => (a[1].at || 0) - (b[1].at || 0));
+    while (deletedUsers.size > 5000 && oldest.length) {
+      deletedUsers.delete(oldest.shift()[0]);
+    }
+  }
+  kickUserFromAllServers(userId);
+  for (const srv of servers.values()) {
+    if (Array.isArray(srv.bannedUserIds) && srv.bannedUserIds.includes(userId)) {
+      srv.bannedUserIds = srv.bannedUserIds.filter((id) => id !== userId);
+    }
+  }
+  profiles.delete(userId);
+  approvedUsers.delete(userId);
+  pendingDevices.delete(userId);
+  bannedUsers.delete(userId);
+  offlineQueue.delete(userId);
+  usage.delete(userId);
+  mediaQuota.delete(userId);
+  for (const [mid, m] of Array.from(mediaIndex.entries())) {
+    if (m.owner === userId) removeMediaBlob(mid);
+    else if (Array.isArray(m.pending) && m.pending.includes(userId)) {
+      m.pending = m.pending.filter((id) => id !== userId);
+    }
+  }
+  for (const k of Array.from(dmHistory.keys())) {
+    if (k.split('|').includes(userId)) dmHistory.delete(k);
+  }
+  for (const [fk, f] of Array.from(friendships.entries())) {
+    if (f.a === userId || f.b === userId) {
+      const peerId = f.a === userId ? f.b : f.a;
+      friendships.delete(fk);
+      enqueueOrDeliver(peerId, { type: 'friend_removed', peerId: userId }, true);
+    }
+  }
+  for (const [iid, inv] of Array.from(pendingFriendInvites.entries())) {
+    if (inv.from === userId || inv.to === userId) pendingFriendInvites.delete(iid);
+  }
+  for (const [iid, inv] of Array.from(pendingServerInvites.entries())) {
+    if (inv.from === userId || inv.to === userId) pendingServerInvites.delete(iid);
+  }
+  blockedUsers.delete(userId);
+  for (const set of blockedUsers.values()) set.delete(userId);
+  for (const [tokKey, sess] of Array.from(adminSessions.entries())) {
+    if (sess.userId === userId) adminSessions.delete(tokKey);
+  }
+  if (live) {
+    sendJson(live.ws, { type: 'auth_error', code: 'PROFILE_DELETED', error: 'Ваш профиль удалён администратором' });
+    try { live.ws.close(4013, 'Deleted'); } catch {}
+  }
+  saveLocalStore();
+  scheduleSave();
+  return true;
+}
+
+function banUser(userId) {
+  if (!userId || userId === adminUserId) return;
+  const prof = profiles.get(userId);
+  bannedUsers.set(userId, { displayName: prof?.displayName || 'Устройство', at: Date.now() });
+  approvedUsers.delete(userId);
+  pendingDevices.delete(userId);
+  kickUserFromVoiceAndCalls(userId, 'banned');
+  const live = clients.get(userId);
+  if (live) {
+    sendJson(live.ws, { type: 'auth_error', code: 'BANNED', error: 'Доступ закрыт администратором' });
+    try { live.ws.close(4010, 'Banned'); } catch {}
+  }
+  saveLocalStore();
+  scheduleSave();
+}
+
+// --- HTTP Server ---
+const server = http.createServer(async (req, res) => {
+  const reqUrl = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
+  const pathname = reqUrl.pathname;
+
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type, X-User-Id, X-Ts, X-Signature, X-Admin-Token, X-AI-Api-Key, X-Media-Id, X-Server-Id, X-To-Peer, X-Dm-Voice',
+    });
+    res.end();
+    return;
+  }
+
+  if (req.method === 'GET' && (pathname === '/health' || pathname === '/api/probe')) {
+    return sendHttpJson(res, 200, {
+      ok: true,
+      name: 'semcord-relay',
+      version: SERVER_VERSION,
+      region: REGION,
+      uptimeSec: Math.floor(process.uptime()),
+      supportsBinaryVoice: true,
+      supportsServers: true,
+      supportsMedia: true,
+      supportsAdmin: PASSWORD_PRESENT,
+      cameraEnabled,
+      cloudStoreOk,
+      onlineUsers: clients.size,
+      serversTotal: servers.size,
+      activeVoiceRooms: voiceRooms.size,
+      ts: Date.now(),
+    });
+  }
+
+  const profileMatch = pathname.match(/^\/api\/profile\/([a-f0-9]{16})$/);
+  if (req.method === 'GET' && profileMatch) {
+    const uid = profileMatch[1];
+    const prof = profiles.get(uid);
+    if (!prof) return sendHttpJson(res, 404, { ok: false, error: 'User not found' });
+    return sendHttpJson(res, 200, {
+      ok: true,
+      profile: {
+        userId: prof.userId,
+        tag: prof.tag || computeUserTag(uid),
+        displayName: prof.displayName,
+        avatarColor: prof.avatarColor || '#5865F2',
+        customStatus: prof.customStatus || '',
+        x25519PubB64: prof.x25519Pub,
+        ed25519PubB64: prof.ed25519Pub,
+        status: getPublicUserStatus(uid),
+        lastSeenAt: clients.has(uid) ? Date.now() : Number(prof.updatedAt || 0),
+      },
+    });
+  }
+
+  // --- Media API ---
+  if (req.method === 'POST' && pathname === '/api/media/upload') {
+    try {
+      const userId = String(req.headers['x-user-id'] || '').trim();
+      const mediaId = String(req.headers['x-media-id'] || '').trim().toLowerCase();
+      const serverId = String(req.headers['x-server-id'] || '').trim();
+      const toPeer = String(req.headers['x-to-peer'] || '').trim();
+      const isDmVoice = String(req.headers['x-dm-voice'] || '') === '1';
+      const ts = Number(req.headers['x-ts'] || 0);
+      const signature = String(req.headers['x-signature'] || '').trim();
+
+      if (!userId || !MEDIA_ID_RE.test(mediaId) || !ts || !signature) {
+        return sendHttpJson(res, 400, { ok: false, error: 'Missing media upload headers' });
+      }
+      if (!isAccessAllowed(userId)) return sendHttpJson(res, 403, { ok: false, error: 'Access denied' });
+      if (Math.abs(Date.now() - ts) > 5 * 60 * 1000) return sendHttpJson(res, 400, { ok: false, error: 'Timestamp expired' });
+
+      const buf = await readRawBody(req, MEDIA_MAX_BYTES);
+      if (!buf.length) return sendHttpJson(res, 400, { ok: false, error: 'Empty body' });
+
+      if (!verifyUserSignature(userId, `semcord-media-up:${userId}:${mediaId}:${ts}:${buf.length}`, signature)) {
+        return sendHttpJson(res, 403, { ok: false, error: 'Invalid upload signature' });
+      }
+
+      const now = Date.now();
+      let q = mediaQuota.get(userId);
+      if (!q || now - q.dayStart > 24 * 60 * 60 * 1000) { q = { dayStart: now, dayBytes: 0 }; mediaQuota.set(userId, q); }
+      if (q.dayBytes + buf.length > MEDIA_USER_DAILY_BYTES) return sendHttpJson(res, 429, { ok: false, error: 'Daily media quota exceeded' });
+
+      let pending = [];
+      let safeServerId = '';
+      if (serverId) {
+        const srv = servers.get(serverId);
+        if (!srv || !srv.members.some((m) => m.userId === userId)) return sendHttpJson(res, 403, { ok: false, error: 'Not a server member' });
+        safeServerId = serverId;
+        pending = srv.members.map((m) => m.userId).filter((u) => u !== userId);
+      } else if (toPeer) {
+        pending = [toPeer];
+      }
+
+      makeRoomForMedia(buf.length);
+      await storeMediaBlob(mediaId, buf, userId);
+      q.dayBytes += buf.length;
+      mediaIndex.set(mediaId, { owner: userId, pending, serverId: safeServerId, isDmVoice, size: buf.length, createdAt: now });
+      serverTraffic.inBytes += buf.length;
+      addUsage(userId, 'media', buf.length);
+      scheduleSave();
+      return sendHttpJson(res, 200, { ok: true, mediaId, size: buf.length });
+    } catch (err) {
+      return sendHttpJson(res, err?.message === 'Body too large' ? 413 : 500, { ok: false, error: err?.message || 'Upload error' });
+    }
+  }
+
+  const mediaAckMatch = pathname.match(/^\/api\/media\/([a-f0-9]{16,32})\/ack$/);
+  if (req.method === 'POST' && mediaAckMatch) {
+    try {
+      const mediaId = mediaAckMatch[1];
+      const body = await readJsonBody(req, 8 * 1024);
+      const userId = String(body.userId || '').trim();
+      const ts = Number(body.ts || 0);
+      const signature = String(body.signature || '').trim();
+      if (!userId || !ts || !signature) return sendHttpJson(res, 400, { ok: false, error: 'Missing ack fields' });
+      if (Math.abs(Date.now() - ts) > 5 * 60 * 1000) return sendHttpJson(res, 400, { ok: false, error: 'Timestamp expired' });
+      if (!verifyUserSignature(userId, `semcord-media-ack:${userId}:${mediaId}:${ts}`, signature)) {
+        return sendHttpJson(res, 403, { ok: false, error: 'Invalid ack signature' });
+      }
+      const entry = mediaIndex.get(mediaId);
+      if (entry && entry.isDmVoice && entry.pending.includes(userId)) {
+        entry.pending = entry.pending.filter((u) => u !== userId);
+        if (entry.pending.length === 0) removeMediaBlob(mediaId);
+        scheduleSave();
+      }
+      return sendHttpJson(res, 200, { ok: true, deleted: !mediaIndex.has(mediaId) });
+    } catch (err) {
+      return sendHttpJson(res, 400, { ok: false, error: err?.message || 'Bad request' });
+    }
+  }
+
+  const mediaGetMatch = pathname.match(/^\/api\/media\/([a-f0-9]{16,32})$/);
+  if (req.method === 'GET' && mediaGetMatch) {
+    try {
+      const mediaId = mediaGetMatch[1];
+      const userId = String(req.headers['x-user-id'] || '').trim();
+      const ts = Number(req.headers['x-ts'] || 0);
+      const signature = String(req.headers['x-signature'] || '').trim();
+      if (!userId || !ts || !signature) return sendHttpJson(res, 400, { ok: false, error: 'Missing auth headers' });
+      if (!isAccessAllowed(userId)) return sendHttpJson(res, 403, { ok: false, error: 'Access denied' });
+      if (Math.abs(Date.now() - ts) > 5 * 60 * 1000) return sendHttpJson(res, 400, { ok: false, error: 'Timestamp expired' });
+      const entry = mediaIndex.get(mediaId);
+      if (!entry) return sendHttpJson(res, 404, { ok: false, error: 'Media not found or expired' });
+      const isSrvMember = entry.serverId && servers.get(entry.serverId)?.members.some((m) => m.userId === userId);
+      if (entry.owner !== userId && !entry.pending.includes(userId) && !isSrvMember) {
+        return sendHttpJson(res, 403, { ok: false, error: 'Forbidden' });
+      }
+      if (!verifyUserSignature(userId, `semcord-media-get:${userId}:${mediaId}:${ts}`, signature)) {
+        return sendHttpJson(res, 403, { ok: false, error: 'Invalid signature' });
+      }
+      const buf = await loadMediaBlob(mediaId);
+      if (!buf) return sendHttpJson(res, 404, { ok: false, error: 'Blob missing' });
+      addServerOut(buf.length);
+      addUsage(userId, 'media', buf.length);
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': String(buf.length),
+        'Access-Control-Allow-Origin': '*',
+      });
+      res.end(buf);
+      return;
+    } catch (err) {
+      return sendHttpJson(res, 500, { ok: false, error: err?.message || 'Download error' });
+    }
+  }
+
+  // --- Admin API ---
+  if (req.method === 'POST' && pathname === '/api/admin/login') {
+    const ip = getClientIp(req);
+    try {
+      if (!ADMIN_PASSWORD_HASH) {
+        return sendHttpJson(res, 503, { ok: false, error: 'Админ-панель не настроена (ADMIN_PASSWORD_HASH)' });
+      }
+      if (isAdminLocked(ip)) return sendHttpJson(res, 429, { ok: false, error: 'Слишком много попыток. Подождите 15 минут.' });
+      const body = await readJsonBody(req, 8 * 1024);
+      const userId = String(body.userId || '').trim();
+      const ts = Number(body.ts || 0);
+      const signature = String(body.signature || '').trim();
+      const password = String(body.password || '');
+      if (!userId) return sendHttpJson(res, 400, { ok: false, error: 'Missing userId' });
+      if (adminUserId && userId !== adminUserId) {
+        registerAdminFail(ip);
+        return sendHttpJson(res, 403, { ok: false, error: 'Только с устройства владельца' });
+      }
+      if (!ts || Math.abs(Date.now() - ts) > 5 * 60 * 1000) return sendHttpJson(res, 400, { ok: false, error: 'Время запроса истекло' });
+      if (!verifyUserSignature(userId, `semcord-admin:${userId}:${ts}`, signature)) {
+        registerAdminFail(ip);
+        return sendHttpJson(res, 403, { ok: false, error: 'Неверная подпись' });
+      }
+      if (!(await verifyAdminPassword(password))) {
+        registerAdminFail(ip);
+        return sendHttpJson(res, 403, { ok: false, error: 'Неверный пароль' });
+      }
+      adminFails.delete(ip);
+      if (!adminUserId) {
+        adminUserId = userId;
+      }
+      const token = crypto.randomBytes(24).toString('hex');
+      adminSessions.set(hashAdminToken(token), { userId, expiresAt: Date.now() + ADMIN_SESSION_MS, pwdFp: ADMIN_PWD_FP });
+      saveLocalStore();
+      scheduleSave();
+      return sendHttpJson(res, 200, { ok: true, token, stats: buildAdminStats() });
+    } catch (err) {
+      return sendHttpJson(res, 400, { ok: false, error: err?.message || 'Bad request' });
+    }
+  }
+
+  if (req.method === 'POST' && pathname === '/api/admin/logout') {
+    const tok = String(req.headers['x-admin-token'] || '').trim();
+    if (tok && adminSessions.delete(hashAdminToken(tok))) {
+      saveLocalStore();
+      scheduleSave();
+    }
+    return sendHttpJson(res, 200, { ok: true });
+  }
+
+  if (req.method === 'GET' && pathname === '/api/admin/stats') {
+    if (!isValidAdminSession(req)) return sendHttpJson(res, 401, { ok: false, error: 'Сессия истекла' });
+    return sendHttpJson(res, 200, buildAdminStats());
+  }
+
+  if (req.method === 'POST' && pathname === '/api/admin/action') {
+    if (!isValidAdminSession(req)) return sendHttpJson(res, 401, { ok: false, error: 'Сессия истекла' });
+    try {
+      const body = await readJsonBody(req, 8 * 1024);
+      const action = String(body.action || '').trim();
+      const targetId = String(body.userId || '').trim();
+      if (action === 'ban' && targetId) banUser(targetId);
+      else if (action === 'unban' && targetId) { bannedUsers.delete(targetId); saveLocalStore(); scheduleSave(); }
+      else if (action === 'kick' && targetId) {
+        if (targetId === adminUserId) return sendHttpJson(res, 400, { ok: false, error: 'Нельзя отключить администратора' });
+        const live = clients.get(targetId);
+        if (live) { sendJson(live.ws, { type: 'auth_error', code: 'KICKED', error: 'Отключён администратором' }); try { live.ws.close(4012, 'Kicked'); } catch {} }
+      } else if (action === 'kick_voice' && targetId) {
+        kickUserFromVoiceAndCalls(targetId, 'admin_kicked');
+      } else if (action === 'kick_chats' && targetId) {
+        if (targetId === adminUserId) return sendHttpJson(res, 400, { ok: false, error: 'Нельзя исключить администратора' });
+        kickUserFromAllServers(targetId);
+        saveLocalStore();
+        scheduleSave();
+      } else if (action === 'delete_profile' && targetId) {
+        if (targetId === adminUserId) return sendHttpJson(res, 400, { ok: false, error: 'Нельзя удалить профиль администратора' });
+        deleteUserProfile(targetId);
+      } else if (action === 'admin_server_kick') {
+        const sid = String(body.serverId || '').trim();
+        const srv = servers.get(sid);
+        if (!srv || !targetId || targetId === adminUserId) return sendHttpJson(res, 400, { ok: false, error: 'Некорректные параметры' });
+        for (const ch of srv.channels) {
+          if (ch.voiceRoomId && voiceRooms.get(ch.voiceRoomId)?.participants.has(targetId)) {
+            const live = clients.get(targetId);
+            if (live && live.ws.readyState === 1) sendJson(live.ws, { type: 'voice_kicked', roomId: ch.voiceRoomId, reason: 'admin_kicked' });
+            removeUserFromVoiceRoom(ch.voiceRoomId, targetId);
+          }
+        }
+        srv.members = srv.members.filter((m) => m.userId !== targetId);
+        if (body.ban) srv.bannedUserIds = Array.from(new Set([...(srv.bannedUserIds || []), targetId]));
+        if (srv.members.length === 0) {
+          cleanupServerResources(srv);
+          servers.delete(srv.serverId);
+        } else {
+          if (srv.ownerId === targetId) promoteServerOwner(srv);
+          srv.updatedAt = Date.now();
+          broadcastToServer(srv.serverId, { type: 'server_updated', server: serializeServer(srv) });
+        }
+        enqueueOrDeliver(targetId, { type: 'server_kicked', serverId: sid, banned: Boolean(body.ban) }, true);
+        saveLocalStore();
+        scheduleSave();
+      } else if (action === 'admin_server_delete') {
+        const sid = String(body.serverId || '').trim();
+        const srv = servers.get(sid);
+        if (!srv) return sendHttpJson(res, 404, { ok: false, error: 'Сервер не найден' });
+        cleanupServerResources(srv);
+        broadcastToServer(srv.serverId, { type: 'server_deleted', serverId: srv.serverId });
+        servers.delete(srv.serverId);
+        saveLocalStore();
+        scheduleSave();
+      } else if (action === 'set_camera_enabled') {
+        cameraEnabled = Boolean(body.enabled);
+        if (!cameraEnabled) {
+          for (const room of voiceRooms.values()) {
+            let changed = false;
+            for (const p of room.participants.values()) {
+              if (p.cameraOn) { p.cameraOn = false; changed = true; }
+            }
+            if (changed) {
+              room.updatedAt = Date.now();
+              broadcastToServer(room.serverId, { type: 'voice_room_state', room: serializeVoiceRoom(room) });
+            }
+          }
+        }
+        broadcastGlobal({ type: 'server_config', cameraEnabled });
+        saveLocalStore();
+        scheduleSave();
+      } else if (action === 'approve' && targetId) { approvedUsers.add(targetId); pendingDevices.delete(targetId); saveLocalStore(); scheduleSave(); }
+      else if (action === 'reject_pending' && targetId) { pendingDevices.delete(targetId); saveLocalStore(); scheduleSave(); }
+      else if (action === 'set_closed_mode') {
+        closedMode = Boolean(body.enabled);
+        if (closedMode) {
+          for (const uid of profiles.keys()) if (!bannedUsers.has(uid)) approvedUsers.add(uid);
+          if (adminUserId) approvedUsers.add(adminUserId);
+        }
+        saveLocalStore();
+        scheduleSave();
+      } else if (action === 'set_ping_schedule') {
+        pingSchedule = {
+          enabled: body.enabled !== undefined ? Boolean(body.enabled) : pingSchedule.enabled,
+          startHour: clampHour(body.startHour, pingSchedule.startHour),
+          endHour: clampHour(body.endHour, pingSchedule.endHour),
+          tzOffsetHours: Math.max(-12, Math.min(14, Math.floor(Number(body.tzOffsetHours ?? pingSchedule.tzOffsetHours)))),
+        };
+        saveLocalStore();
+        scheduleSave();
+      } else {
+        return sendHttpJson(res, 400, { ok: false, error: 'Unknown action' });
+      }
+      return sendHttpJson(res, 200, buildAdminStats());
+    } catch (err) {
+      return sendHttpJson(res, 400, { ok: false, error: err?.message || 'Bad request' });
+    }
+  }
+
+  // --- AI Proxy ---
+  if (req.method === 'POST' && pathname === '/api/ai-proxy') {
+    const ip = getClientIp(req) || 'unknown';
+    const now = Date.now();
+    const bucket = aiRateBuckets.get(ip);
+    if (!bucket || now > bucket.resetAt) aiRateBuckets.set(ip, { count: 1, resetAt: now + 60_000 });
+    else if (bucket.count >= 25) return sendHttpJson(res, 429, { ok: false, error: 'Rate limit exceeded' });
+    else bucket.count++;
+
+    const userId = String(req.headers['x-user-id'] || '').trim();
+    const ts = Number(req.headers['x-ts'] || 0);
+    const signature = String(req.headers['x-signature'] || '').trim();
+    if (!userId || !ts || !signature) return sendHttpJson(res, 401, { ok: false, error: 'Missing AI auth headers' });
+    if (!verifyUserSignature(userId, `semcord-ai:${userId}:${ts}`, signature)) return sendHttpJson(res, 403, { ok: false, error: 'Invalid signature' });
+    try {
+      const body = await readJsonBody(req, 32 * 1024);
+      const targetUrl = new URL(String(body.providerUrl || ''));
+      if (targetUrl.protocol !== 'https:' || !ALLOWED_AI_HOSTS.has(targetUrl.hostname)) {
+        return sendHttpJson(res, 403, { ok: false, error: `Host not allowed: ${targetUrl.hostname}` });
+      }
+      const apiKey = String(req.headers['x-ai-api-key'] || '').trim() || (targetUrl.hostname === 'api.groq.com' ? SERVER_AI_API_KEY : '');
+      if (!apiKey) return sendHttpJson(res, 400, { ok: false, error: 'Missing API key' });
+      const upstream = await fetchWithTimeout(targetUrl.toString(), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+        body: JSON.stringify({
+          model: body.model,
+          messages: Array.isArray(body.messages) ? body.messages.slice(0, 10) : [],
+          max_tokens: Math.min(Math.max(Number(body.max_tokens || 500), 64), 800),
+          temperature: typeof body.temperature === 'number' ? body.temperature : 0.2,
+        }),
+      }, 20000);
+      const txt = await upstream.text();
+      res.writeHead(upstream.status, { 'Content-Type': 'application/json; charset=utf-8', 'Access-Control-Allow-Origin': '*' });
+      res.end(txt);
+      return;
+    } catch (err) {
+      return sendHttpJson(res, 502, { ok: false, error: err?.message || 'AI proxy error' });
+    }
+  }
+
+  // --- Optional Static Web Client (for local/single-origin hosting) ---
+  if (PUBLIC_WEB_DIR && req.method === 'GET') {
+    const safeRel = path.normalize(pathname === '/' ? '/index.html' : pathname).replace(/^(\.\.(\/|\\|$))+/, '');
+    let filePath = path.join(PUBLIC_WEB_DIR, safeRel);
+    if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+      filePath = path.join(PUBLIC_WEB_DIR, 'index.html');
+    }
+    if (fs.existsSync(filePath) && filePath.startsWith(PUBLIC_WEB_DIR)) {
+      const ext = path.extname(filePath).toLowerCase();
+      res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
+      fs.createReadStream(filePath).pipe(res);
+      return;
+    }
+  }
+
+  sendHttpJson(res, 404, { ok: false, error: 'Not found' });
+});
+
+// --- WebSocket Server ---
+const wss = new WebSocketServer({
+  server,
+  path: '/ws',
+  maxPayload: 512 * 1024,
+  perMessageDeflate: false,
+});
+
+wss.on('connection', (ws, req) => {
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });
+  if (req.socket) {
+    req.socket.setNoDelay(true);
+    req.socket.setKeepAlive(true, 15000);
+  }
+
+  const clientIp = getClientIp(req);
+  if (clientIp) {
+    const cnt = ipWsCounts.get(clientIp) || 0;
+    if (cnt >= MAX_WS_PER_IP) { try { ws.close(4029, 'Too many connections'); } catch {} return; }
+    ipWsCounts.set(clientIp, cnt + 1);
+  }
+
+  const nonce = crypto.randomBytes(24).toString('hex');
+  let authedUserId = null;
+  let wsJsonCount = 0;
+  let wsJsonWindowReset = Date.now() + 60_000;
+  let lastDeadNoticeAt = 0;
+
+  sendJson(ws, { type: 'challenge', nonce, serverTimeMs: Date.now(), region: REGION });
+
+  const authTimer = setTimeout(() => {
+    if (!authedUserId && ws.readyState === 1) ws.close(4001, 'Auth timeout');
+  }, 15_000);
+
+  ws.on('message', (data, isBinary) => {
+    // --- Binary Fast-Path: 0xA1 (DM 1:1) & 0xA2 (Voice Room) ---
+    if (isBinary) {
+      if (!authedUserId) return;
+      const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+      if (buf.length <= VOICE_HEADER_LEN || buf.length > MAX_VOICE_FRAME_BYTES) return;
+      const magic = buf[0];
+      const id = buf.subarray(1, VOICE_HEADER_LEN).toString('utf8');
+
+      if (magic === DM_VOICE_MAGIC) {
+        const sess = activeDmCalls.get(id);
+        if (!sess || (sess.a !== authedUserId && sess.b !== authedUserId)) {
+          const now = Date.now();
+          if (now - lastDeadNoticeAt > 1500) {
+            lastDeadNoticeAt = now;
+            sendJson(ws, { type: 'call_hangup', callId: id, reason: 'call_not_found', ts: now });
+          }
+          return;
+        }
+        sess.lastFrameAt = Date.now();
+        const peerId = sess.a === authedUserId ? sess.b : sess.a;
+        serverTraffic.inBytes += buf.length;
+        addUsage(authedUserId, 'call', buf.length);
+        const target = clients.get(peerId);
+        if (target && target.ws.readyState === 1) {
+          target.ws.send(buf, { binary: true, compress: false });
+          addServerOut(buf.length);
+          addUsage(peerId, 'call', buf.length);
+        }
+        return;
+      }
+
+      if (magic === ROOM_VOICE_MAGIC) {
+        const room = voiceRooms.get(id);
+        if (!room || !room.participants.has(authedUserId)) return;
+        serverTraffic.inBytes += buf.length;
+        addUsage(authedUserId, 'call', buf.length);
+        for (const [peerId, pState] of room.participants.entries()) {
+          if (peerId === authedUserId || pState.deafened) continue;
+          const target = clients.get(peerId);
+          if (target && target.ws.readyState === 1) {
+            target.ws.send(buf, { binary: true, compress: false });
+            addServerOut(buf.length);
+            addUsage(peerId, 'call', buf.length);
+          }
+        }
+        return;
+      }
+      return;
+    }
+
+    // --- JSON Messages ---
+    const nowWin = Date.now();
+    if (nowWin > wsJsonWindowReset) { wsJsonCount = 0; wsJsonWindowReset = nowWin + 60_000; }
+    if (++wsJsonCount > WS_JSON_RATE_PER_MIN) return;
+
+    let msg;
+    try { msg = JSON.parse(data.toString('utf8')); } catch { return; }
+
+    if (msg.type === 'ping') {
+      sendJson(ws, { type: 'pong', ts: msg.ts, serverTs: Date.now() });
+      return;
+    }
+
+    if (!authedUserId) {
+      if (msg.type !== 'auth') return sendJson(ws, { type: 'error', code: 'UNAUTHENTICATED' });
+      const { userId, x25519Pub, ed25519Pub, displayName, avatarColor, signature, status, customStatus } = msg;
+      if (!userId || !x25519Pub || !ed25519Pub || !signature) {
+        sendJson(ws, { type: 'auth_error', error: 'Missing auth fields' });
+        ws.close(4002, 'Invalid auth');
+        return;
+      }
+      if (computeExpectedUserId(x25519Pub, ed25519Pub) !== userId) {
+        sendJson(ws, { type: 'auth_error', error: 'UserId mismatch' });
+        ws.close(4003, 'UserId mismatch');
+        return;
+      }
+      if (!verifyEd25519Signature(ed25519Pub, `semcord-auth:${nonce}:${userId}`, signature)) {
+        sendJson(ws, { type: 'auth_error', error: 'Invalid signature' });
+        ws.close(4004, 'Bad signature');
+        return;
+      }
+      if (deletedUsers.has(userId)) {
+        sendJson(ws, { type: 'auth_error', code: 'PROFILE_DELETED', error: 'Ваш профиль удалён администратором' });
+        ws.close(4013, 'Deleted');
+        return;
+      }
+      if (bannedUsers.has(userId)) {
+        sendJson(ws, { type: 'auth_error', code: 'BANNED', error: 'Доступ закрыт администратором' });
+        ws.close(4010, 'Banned');
+        return;
+      }
+      if (closedMode && userId !== adminUserId && !approvedUsers.has(userId)) {
+        pendingDevices.set(userId, {
+          userId,
+          displayName: String(displayName || 'Пользователь').slice(0, 40),
+          appVersion: String(msg.appVersion || '').slice(0, 24),
+          osVersion: String(msg.osVersion || '').slice(0, 32),
+          lastIp: clientIp,
+          at: Date.now(),
+        });
+        scheduleSave();
+        sendJson(ws, { type: 'auth_error', code: 'PENDING_APPROVAL', error: 'Ожидание одобрения администратора' });
+        ws.close(4011, 'Pending approval');
+        return;
+      }
+
+      clearTimeout(authTimer);
+      authedUserId = userId;
+      ws.semcordUserId = userId;
+
+      const existing = clients.get(userId);
+      if (existing && existing.ws !== ws && existing.ws.readyState === 1) {
+        existing.ws.close(4000, 'Replaced by new connection');
+      }
+
+      const prevProf = profiles.get(userId) || {};
+      const validStatuses = new Set(['online', 'idle', 'dnd', 'invisible']);
+      const safeStatus = validStatuses.has(status) ? status : (prevProf.lastStatus || 'online');
+      const profile = {
+        userId,
+        tag: prevProf.tag || computeUserTag(userId),
+        x25519Pub,
+        ed25519Pub,
+        displayName: String(displayName || prevProf.displayName || 'Пользователь').slice(0, 40),
+        avatarColor: String(avatarColor || prevProf.avatarColor || '#5865F2').slice(0, 16),
+        customStatus: String(customStatus ?? prevProf.customStatus ?? '').slice(0, 80),
+        lastStatus: safeStatus,
+        appVersion: String(msg.appVersion || prevProf.appVersion || '').slice(0, 24),
+        osVersion: String(msg.osVersion || prevProf.osVersion || '').slice(0, 32),
+        lastIp: clientIp || prevProf.lastIp || '',
+        updatedAt: Date.now(),
+      };
+      profiles.set(userId, profile);
+      clients.set(userId, { ws, ...profile, status: safeStatus, lastSeen: Date.now() });
+      scheduleSave();
+
+      // Gather user's servers and their active voice rooms
+      const myServers = [];
+      const myServerIds = new Set();
+      for (const srv of servers.values()) {
+        if (srv.members.some((m) => m.userId === userId)) {
+          myServers.push(serializeServer(srv));
+          myServerIds.add(srv.serverId);
+        }
+      }
+      const activeRooms = [];
+      for (const room of voiceRooms.values()) {
+        if (myServerIds.has(room.serverId)) activeRooms.push(serializeVoiceRoom(room));
+      }
+
+      sendJson(ws, {
+        type: 'auth_ok',
+        userId,
+        tag: profile.tag,
+        version: SERVER_VERSION,
+        region: REGION,
+        cloudStoreOk,
+        supportsMedia: true,
+        supportsAdmin: PASSWORD_PRESENT,
+        cameraEnabled,
+        isAdmin: Boolean(adminUserId && userId === adminUserId),
+        servers: myServers,
+        voiceRooms: activeRooms,
+        friends: getUserFriends(userId),
+        incomingFriendInvites: getIncomingFriendInvites(userId),
+        outgoingFriendInvites: getOutgoingFriendInvites(userId),
+        pendingServerInvites: getPendingServerInvitesFor(userId),
+        blockedUserIds: Array.from(blockedUsers.get(userId) || []),
+        serverTimeMs: Date.now(),
+      });
+
+      // Resume DM calls & voice timers if reconnected within grace period
+      for (const [cid, s] of activeDmCalls.entries()) {
+        if (s.a === userId || s.b === userId) {
+          clearDmTimer(cid, userId);
+          const peerId = s.a === userId ? s.b : s.a;
+          enqueueOrDeliver(peerId, { type: 'call_resumed', callId: cid, from: userId, ts: Date.now() });
+        }
+      }
+      for (const [rid, room] of voiceRooms.entries()) {
+        if (room.participants.has(userId)) clearVoiceTimer(rid, userId);
+      }
+
+      flushOfflineQueue(userId, ws);
+      broadcastPresence(userId);
+      return;
+    }
+
+    const rawBytes = Buffer.byteLength(data.toString('utf8'), 'utf8');
+    serverTraffic.inBytes += rawBytes;
+    addUsage(authedUserId, 'chat', rawBytes);
+    const me = clients.get(authedUserId);
+    if (me) me.lastSeen = Date.now();
+
+    switch (msg.type) {
+      case 'ack': {
+        if (msg.queueId || msg.msgId) ackQueuedItem(authedUserId, String(msg.queueId || ''), String(msg.msgId || ''));
+        break;
+      }
+
+      case 'profile_update': {
+        if (!me) break;
+        if (typeof msg.displayName === 'string' && msg.displayName.trim()) me.displayName = msg.displayName.trim().slice(0, 40);
+        if (typeof msg.avatarColor === 'string' && msg.avatarColor.trim()) me.avatarColor = msg.avatarColor.trim().slice(0, 16);
+        if (typeof msg.customStatus === 'string') me.customStatus = msg.customStatus.slice(0, 80);
+        const prof = profiles.get(authedUserId);
+        if (prof) {
+          prof.displayName = me.displayName;
+          prof.avatarColor = me.avatarColor;
+          prof.customStatus = me.customStatus;
+          prof.updatedAt = Date.now();
+        }
+        // Update participant card if currently in voice
+        for (const room of voiceRooms.values()) {
+          const p = room.participants.get(authedUserId);
+          if (p) {
+            p.displayName = me.displayName;
+            p.avatarColor = me.avatarColor;
+            broadcastToServer(room.serverId, { type: 'voice_room_state', room: serializeVoiceRoom(room) });
+          }
+        }
+        scheduleSave();
+        broadcastPresence(authedUserId);
+        sendJson(ws, { type: 'profile_updated', ok: true });
+        break;
+      }
+
+      case 'status_update': {
+        if (!me) break;
+        const allowed = new Set(['online', 'idle', 'dnd', 'invisible']);
+        if (allowed.has(msg.status)) {
+          me.status = msg.status;
+          const prof = profiles.get(authedUserId);
+          if (prof) { prof.lastStatus = msg.status; prof.updatedAt = Date.now(); }
+        }
+        if (typeof msg.customStatus === 'string') {
+          me.customStatus = msg.customStatus.slice(0, 80);
+          const prof = profiles.get(authedUserId);
+          if (prof) prof.customStatus = me.customStatus;
+        }
+        scheduleSave();
+        broadcastPresence(authedUserId);
+        break;
+      }
+
+      case 'presence_query': {
+        const peerIds = Array.isArray(msg.peerIds) ? msg.peerIds.slice(0, 100).map(String) : [];
+        const statuses = peerIds.map((pid) => {
+          const prof = profiles.get(pid);
+          const online = clients.get(pid);
+          return {
+            userId: pid,
+            status: getPublicUserStatus(pid),
+            customStatus: online?.customStatus ?? prof?.customStatus ?? '',
+            displayName: online?.displayName || prof?.displayName || null,
+            avatarColor: online?.avatarColor || prof?.avatarColor || null,
+            lastSeenAt: online ? Date.now() : Number(prof?.updatedAt || 0),
+          };
+        });
+        sendJson(ws, { type: 'presence_result', statuses });
+        break;
+      }
+
+      case 'user_lookup': {
+        const uid = String(msg.userId || '').trim();
+        const prof = profiles.get(uid);
+        if (!prof) {
+          sendJson(ws, { type: 'user_lookup_result', ok: false, userId: uid });
+        } else {
+          sendJson(ws, {
+            type: 'user_lookup_result',
+            ok: true,
+            profile: {
+              userId: prof.userId,
+              tag: prof.tag || computeUserTag(uid),
+              displayName: prof.displayName,
+              avatarColor: prof.avatarColor || '#5865F2',
+              x25519PubB64: prof.x25519Pub,
+              ed25519PubB64: prof.ed25519Pub,
+              status: getPublicUserStatus(uid),
+              lastSeenAt: clients.has(uid) ? Date.now() : Number(prof.updatedAt || 0),
+            },
+          });
+        }
+        break;
+      }
+
+      // --- Friends & DMs (Mutual Friendship Enforced) ---
+      case 'friend_invite': {
+        const to = String(msg.to || '').trim();
+        if (!to || to === authedUserId || !me) break;
+        const targetProf = profiles.get(to);
+        if (!targetProf) {
+          sendJson(ws, { type: 'error', code: 'USER_NOT_FOUND', error: 'Пользователь не найден на сервере' });
+          break;
+        }
+        if (isBlockedEither(authedUserId, to)) {
+          sendJson(ws, { type: 'error', code: 'BLOCKED', error: 'Нельзя отправить заявку этому пользователю' });
+          break;
+        }
+        if (areFriends(authedUserId, to)) {
+          sendJson(ws, { type: 'error', code: 'ALREADY_FRIENDS', error: 'Вы уже в друзьях' });
+          break;
+        }
+        // If target already sent us an invite, auto-accept both as mutual friends!
+        const reverse = Array.from(pendingFriendInvites.values()).find((i) => i.from === to && i.to === authedUserId);
+        if (reverse) {
+          pendingFriendInvites.delete(reverse.inviteId);
+          const now = Date.now();
+          friendships.set(pairKey(authedUserId, to), { a: authedUserId, b: to, since: now });
+          scheduleSave();
+          sendJson(ws, { type: 'friend_added', inviteId: reverse.inviteId, friend: serializePeerAsFriend(to, now) });
+          enqueueOrDeliver(to, {
+            type: 'friend_response',
+            inviteId: reverse.inviteId,
+            from: authedUserId,
+            fromName: me.displayName,
+            fromTag: me.tag,
+            fromAvatarColor: me.avatarColor,
+            fromX25519Pub: me.x25519Pub,
+            fromEd25519Pub: me.ed25519Pub,
+            friend: serializePeerAsFriend(authedUserId, now),
+            accepted: true,
+            ts: now,
+          }, true);
+          break;
+        }
+        const existingOut = Array.from(pendingFriendInvites.values()).find((i) => i.from === authedUserId && i.to === to);
+        if (existingOut) {
+          const targetLive = clients.get(to);
+          sendJson(ws, {
+            type: 'invite_sent',
+            inviteId: existingOut.inviteId,
+            to,
+            toName: targetLive?.displayName || targetProf.displayName || 'Пользователь',
+            toTag: targetProf.tag || computeUserTag(to),
+            toAvatarColor: targetLive?.avatarColor || targetProf.avatarColor || '#5865F2',
+            ts: existingOut.ts,
+          });
+          break;
+        }
+        if (!checkInviteRate(authedUserId)) {
+          sendJson(ws, { type: 'error', code: 'RATE_LIMIT', error: 'Слишком много заявок. Попробуйте позже.' });
+          break;
+        }
+        const inviteId = String(msg.inviteId || randomHex(8)).slice(0, 32);
+        const now = Date.now();
+        pendingFriendInvites.set(inviteId, { inviteId, from: authedUserId, to, ts: now });
+        scheduleSave();
+        enqueueOrDeliver(to, {
+          type: 'friend_invite',
+          inviteId,
+          from: authedUserId,
+          fromName: me.displayName,
+          fromTag: me.tag,
+          fromAvatarColor: me.avatarColor,
+          fromX25519Pub: me.x25519Pub,
+          fromEd25519Pub: me.ed25519Pub,
+          ts: now,
+        }, true);
+        const targetLive = clients.get(to);
+        sendJson(ws, {
+          type: 'invite_sent',
+          to,
+          inviteId,
+          toName: targetLive?.displayName || targetProf.displayName || 'Пользователь',
+          toTag: targetProf.tag || computeUserTag(to),
+          toAvatarColor: targetLive?.avatarColor || targetProf.avatarColor || '#5865F2',
+          ts: now,
+        });
+        break;
+      }
+
+      case 'friend_invite_cancel': {
+        const inviteId = String(msg.inviteId || '').trim();
+        const inv = pendingFriendInvites.get(inviteId);
+        if (!inv || inv.from !== authedUserId) break;
+        pendingFriendInvites.delete(inviteId);
+        scheduleSave();
+        sendJson(ws, { type: 'friend_invite_cancelled', inviteId });
+        enqueueOrDeliver(inv.to, { type: 'friend_invite_cancelled', inviteId, from: authedUserId }, true);
+        break;
+      }
+
+      case 'friend_response': {
+        const to = String(msg.to || '').trim();
+        const reqInvId = String(msg.inviteId || '').trim();
+        if (!me) break;
+        let inv = reqInvId ? pendingFriendInvites.get(reqInvId) : null;
+        if (!inv && to) {
+          inv = Array.from(pendingFriendInvites.values()).find((i) => i.from === to && i.to === authedUserId) || null;
+        }
+        if (!inv || inv.to !== authedUserId) break;
+        pendingFriendInvites.delete(inv.inviteId);
+        const accepted = Boolean(msg.accepted);
+        const now = Date.now();
+        if (accepted && !isBlockedEither(authedUserId, inv.from)) {
+          friendships.set(pairKey(authedUserId, inv.from), { a: authedUserId, b: inv.from, since: now });
+          sendJson(ws, { type: 'friend_added', inviteId: inv.inviteId, friend: serializePeerAsFriend(inv.from, now) });
+        }
+        scheduleSave();
+        enqueueOrDeliver(inv.from, {
+          type: 'friend_response',
+          inviteId: inv.inviteId,
+          from: authedUserId,
+          fromName: me.displayName,
+          fromTag: me.tag,
+          fromAvatarColor: me.avatarColor,
+          fromX25519Pub: me.x25519Pub,
+          fromEd25519Pub: me.ed25519Pub,
+          friend: accepted ? serializePeerAsFriend(authedUserId, now) : undefined,
+          accepted,
+          ts: now,
+        }, true);
+        break;
+      }
+
+      case 'friend_remove': {
+        const targetId = String(msg.userId || '').trim();
+        if (!targetId || !areFriends(authedUserId, targetId)) break;
+        friendships.delete(pairKey(authedUserId, targetId));
+        endDmCallsBetween(authedUserId, targetId, 'peer_disconnected');
+        scheduleSave();
+        sendJson(ws, { type: 'friend_removed', peerId: targetId });
+        enqueueOrDeliver(targetId, { type: 'friend_removed', peerId: authedUserId }, true);
+        break;
+      }
+
+      case 'user_block': {
+        const targetId = String(msg.userId || '').trim();
+        if (!targetId || targetId === authedUserId) break;
+        let set = blockedUsers.get(authedUserId);
+        if (!set) { set = new Set(); blockedUsers.set(authedUserId, set); }
+        set.add(targetId);
+        const wasFriend = friendships.delete(pairKey(authedUserId, targetId));
+        if (wasFriend) {
+          endDmCallsBetween(authedUserId, targetId, 'peer_disconnected');
+          sendJson(ws, { type: 'friend_removed', peerId: targetId });
+          enqueueOrDeliver(targetId, { type: 'friend_removed', peerId: authedUserId }, true);
+        }
+        for (const [iid, inv] of Array.from(pendingFriendInvites.entries())) {
+          if ((inv.from === authedUserId && inv.to === targetId) || (inv.from === targetId && inv.to === authedUserId)) {
+            pendingFriendInvites.delete(iid);
+            enqueueOrDeliver(targetId, { type: 'friend_invite_cancelled', inviteId: iid, from: authedUserId }, true);
+          }
+        }
+        for (const [iid, inv] of Array.from(pendingServerInvites.entries())) {
+          if ((inv.from === authedUserId && inv.to === targetId) || (inv.from === targetId && inv.to === authedUserId)) {
+            pendingServerInvites.delete(iid);
+          }
+        }
+        scheduleSave();
+        sendJson(ws, { type: 'blocked_list_updated', blockedUserIds: Array.from(set) });
+        break;
+      }
+
+      case 'user_unblock': {
+        const targetId = String(msg.userId || '').trim();
+        const set = blockedUsers.get(authedUserId);
+        if (set) {
+          set.delete(targetId);
+          if (set.size === 0) blockedUsers.delete(authedUserId);
+          scheduleSave();
+        }
+        sendJson(ws, { type: 'blocked_list_updated', blockedUserIds: Array.from(blockedUsers.get(authedUserId) || []) });
+        break;
+      }
+
+      case 'dm_msg': {
+        const to = String(msg.to || '').trim();
+        if (!to || !msg.msgId || !msg.ciphertext || !msg.nonce) break;
+        if (!areFriends(authedUserId, to) || isBlockedEither(authedUserId, to)) {
+          sendJson(ws, { type: 'error', code: 'NOT_FRIENDS', error: 'Сначала добавьтесь в друзья и дождитесь подтверждения' });
+          break;
+        }
+        const ct = String(msg.ciphertext);
+        const nonce = String(msg.nonce);
+        if (ct.length > MAX_CIPHERTEXT_LEN || nonce.length > 128) break;
+        const payload = {
+          type: 'dm_msg',
+          from: authedUserId,
+          to,
+          fromName: me?.displayName || 'Контакт',
+          fromAvatarColor: me?.avatarColor || '#5865F2',
+          msgId: String(msg.msgId),
+          ciphertext: ct,
+          nonce,
+          seq: Number(msg.seq || 0),
+          ts: Number(msg.ts || Date.now()),
+        };
+        appendHistory(dmHistory, pairKey(authedUserId, to), payload);
+        const resDeliver = enqueueOrDeliver(to, payload, true);
+        sendJson(ws, { type: 'dm_sent', msgId: payload.msgId, to, deliveredOnline: resDeliver.deliveredOnline });
+        break;
+      }
+
+      case 'dm_delivered': {
+        const to = String(msg.to || '').trim();
+        const mid = String(msg.msgId || '');
+        if (!to || !mid || !areFriends(authedUserId, to)) break;
+        ackQueuedItem(authedUserId, '', mid);
+        enqueueOrDeliver(to, { type: 'dm_delivered', from: authedUserId, msgId: mid, ts: Date.now() }, true);
+        break;
+      }
+
+      case 'dm_read': {
+        const to = String(msg.to || '').trim();
+        if (!to || !areFriends(authedUserId, to)) break;
+        enqueueOrDeliver(to, {
+          type: 'dm_read',
+          from: authedUserId,
+          msgIds: Array.isArray(msg.msgIds) ? msg.msgIds.slice(0, 100).map(String) : [],
+          upToTs: Number(msg.upToTs || Date.now()),
+        }, true);
+        break;
+      }
+
+      case 'dm_edit': {
+        const to = String(msg.to || '').trim();
+        if (!to || !msg.msgId || !msg.ciphertext || !msg.nonce || !areFriends(authedUserId, to)) break;
+        const ct = String(msg.ciphertext);
+        const nonce = String(msg.nonce);
+        const ts = Number(msg.ts || Date.now());
+        if (ct.length > MAX_CIPHERTEXT_LEN || nonce.length > 128) break;
+        const list = dmHistory.get(pairKey(authedUserId, to));
+        if (list) {
+          const hit = list.find((m) => m.msgId === msg.msgId && m.from === authedUserId);
+          if (hit) { hit.editCiphertext = ct; hit.editNonce = nonce; hit.editedAt = ts; scheduleSave(); }
+        }
+        enqueueOrDeliver(to, { type: 'dm_edit', from: authedUserId, msgId: String(msg.msgId), ciphertext: ct, nonce, ts }, true);
+        break;
+      }
+
+      case 'dm_delete': {
+        const to = String(msg.to || '').trim();
+        const mid = String(msg.msgId || '');
+        if (!to || !mid || !areFriends(authedUserId, to)) break;
+        const list = dmHistory.get(pairKey(authedUserId, to));
+        if (list) {
+          const idx = list.findIndex((m) => m.msgId === mid && m.from === authedUserId);
+          if (idx >= 0) { list.splice(idx, 1); scheduleSave(); }
+        }
+        enqueueOrDeliver(to, { type: 'dm_delete', from: authedUserId, msgId: mid, ts: Date.now() }, true);
+        break;
+      }
+
+      case 'dm_typing': {
+        const to = String(msg.to || '').trim();
+        if (!to || !areFriends(authedUserId, to)) break;
+        const live = clients.get(to);
+        if (live && live.ws.readyState === 1) sendJson(live.ws, { type: 'dm_typing', from: authedUserId, active: Boolean(msg.active) });
+        break;
+      }
+
+      case 'dm_history_req': {
+        const peerId = String(msg.peerId || '').trim();
+        if (!peerId || !areFriends(authedUserId, peerId)) {
+          sendJson(ws, { type: 'dm_history', peerId, messages: [] });
+          break;
+        }
+        const list = dmHistory.get(pairKey(authedUserId, peerId)) || [];
+        sendJson(ws, { type: 'dm_history', peerId, messages: list });
+        break;
+      }
+
+      // --- Servers (Guilds) & Channels ---
+      case 'server_create': {
+        if (!me) break;
+        if (servers.size >= MAX_SERVERS_TOTAL) { sendJson(ws, { type: 'error', code: 'SERVER_LIMIT' }); break; }
+        const name = String(msg.name || 'Новый сервер').trim().slice(0, 50) || 'Новый сервер';
+        const iconColor = String(msg.iconColor || '#5865F2').slice(0, 16);
+        const serverId = `srv_${randomHex(6)}`;
+        const now = Date.now();
+        const channels = [
+          { channelId: `ch_${randomHex(5)}`, serverId, name: 'основной', type: 'text', topic: 'Общий чат сервера (E2EE)', position: 0 },
+          { channelId: `ch_${randomHex(5)}`, serverId, name: 'медиа', type: 'text', topic: 'Картинки, файлы и голосовые', position: 1 },
+          { channelId: `ch_${randomHex(5)}`, serverId, name: 'Голосовая 1', type: 'voice', voiceRoomId: randomHex(8), position: 2 },
+          { channelId: `ch_${randomHex(5)}`, serverId, name: 'Игровая', type: 'voice', voiceRoomId: randomHex(8), position: 3 },
+        ];
+        const srv = {
+          serverId,
+          name,
+          iconColor,
+          ownerId: authedUserId,
+          channels,
+          members: [{ userId: authedUserId, role: 'owner', joinedAt: now }],
+          bannedUserIds: [],
+          createdAt: now,
+          updatedAt: now,
+        };
+        servers.set(serverId, srv);
+        scheduleSave();
+        sendJson(ws, { type: 'server_created', server: serializeServer(srv), clientReqId: String(msg.clientReqId || '') });
+        break;
+      }
+
+      case 'server_update': {
+        const srv = servers.get(String(msg.serverId || ''));
+        if (!srv || !canManageServer(getMemberRole(srv, authedUserId))) break;
+        if (typeof msg.name === 'string' && msg.name.trim()) srv.name = msg.name.trim().slice(0, 50);
+        if (typeof msg.iconColor === 'string' && msg.iconColor.trim()) srv.iconColor = msg.iconColor.trim().slice(0, 16);
+        srv.updatedAt = Date.now();
+        scheduleSave();
+        broadcastToServer(srv.serverId, { type: 'server_updated', server: serializeServer(srv) });
+        break;
+      }
+
+      case 'server_delete': {
+        const srv = servers.get(String(msg.serverId || ''));
+        if (!srv || srv.ownerId !== authedUserId) break;
+        cleanupServerResources(srv);
+        broadcastToServer(srv.serverId, { type: 'server_deleted', serverId: srv.serverId });
+        servers.delete(srv.serverId);
+        scheduleSave();
+        break;
+      }
+
+      case 'server_leave': {
+        const srv = servers.get(String(msg.serverId || ''));
+        if (!srv || !srv.members.some((m) => m.userId === authedUserId)) break;
+        for (const ch of srv.channels) {
+          if (ch.voiceRoomId) removeUserFromVoiceRoom(ch.voiceRoomId, authedUserId);
+        }
+        srv.members = srv.members.filter((m) => m.userId !== authedUserId);
+        if (srv.members.length === 0) {
+          servers.delete(srv.serverId);
+        } else {
+          if (srv.ownerId === authedUserId) {
+            srv.ownerId = srv.members[0].userId;
+            srv.members[0].role = 'owner';
+          }
+          srv.updatedAt = Date.now();
+          broadcastToServer(srv.serverId, { type: 'server_updated', server: serializeServer(srv) });
+        }
+        sendJson(ws, { type: 'server_left', serverId: srv.serverId });
+        scheduleSave();
+        break;
+      }
+
+      case 'server_invite_create': {
+        const srv = servers.get(String(msg.serverId || ''));
+        if (!srv || !srv.members.some((m) => m.userId === authedUserId)) break;
+        const codeId = randomHex(4); // 8 hex chars; server NEVER sees serverKeyB64!
+        const ttlHours = Math.max(0, Math.min(720, Number(msg.ttlHours ?? 168)));
+        const maxUses = Math.max(0, Math.min(1000, Number(msg.maxUses ?? 0)));
+        const inv = {
+          codeId,
+          serverId: srv.serverId,
+          createdBy: authedUserId,
+          createdAt: Date.now(),
+          expiresAt: ttlHours > 0 ? Date.now() + ttlHours * 3600_000 : 0,
+          maxUses,
+          uses: 0,
+        };
+        serverInvites.set(codeId, inv);
+        scheduleSave();
+        sendJson(ws, { type: 'server_invite_created', invite: inv });
+        break;
+      }
+
+      case 'server_join_invite': {
+        const codeId = String(msg.codeId || '').trim();
+        const inv = serverInvites.get(codeId);
+        if (!inv) { sendJson(ws, { type: 'error', code: 'INVITE_NOT_FOUND', error: 'Приглашение не найдено' }); break; }
+        if (inv.expiresAt && Date.now() > inv.expiresAt) {
+          serverInvites.delete(codeId);
+          scheduleSave();
+          sendJson(ws, { type: 'error', code: 'INVITE_EXPIRED', error: 'Срок действия приглашения истёк' });
+          break;
+        }
+        if (inv.maxUses && inv.uses >= inv.maxUses) {
+          sendJson(ws, { type: 'error', code: 'INVITE_EXHAUSTED', error: 'Лимит использований исчерпан' });
+          break;
+        }
+        const srv = servers.get(inv.serverId);
+        if (!srv) { sendJson(ws, { type: 'error', code: 'SERVER_NOT_FOUND', error: 'Сервер удалён' }); break; }
+        if ((srv.bannedUserIds || []).includes(authedUserId)) {
+          sendJson(ws, { type: 'error', code: 'SERVER_BANNED', error: 'Вы забанены на этом сервере' });
+          break;
+        }
+        if (!srv.members.some((m) => m.userId === authedUserId)) {
+          if (srv.members.length >= MAX_MEMBERS_PER_SERVER) {
+            sendJson(ws, { type: 'error', code: 'SERVER_FULL', error: 'На сервере достигнут лимит участников' });
+            break;
+          }
+          srv.members.push({ userId: authedUserId, role: 'member', joinedAt: Date.now() });
+          srv.updatedAt = Date.now();
+          inv.uses++;
+          scheduleSave();
+          broadcastToServer(srv.serverId, { type: 'server_updated', server: serializeServer(srv) }, authedUserId);
+        }
+        const rooms = [];
+        for (const r of voiceRooms.values()) if (r.serverId === srv.serverId) rooms.push(serializeVoiceRoom(r));
+        sendJson(ws, { type: 'server_joined', server: serializeServer(srv), voiceRooms: rooms, codeId });
+        break;
+      }
+
+      case 'server_direct_invite': {
+        const srv = servers.get(String(msg.serverId || ''));
+        const to = String(msg.to || '').trim();
+        if (!srv || !to || !me || !srv.members.some((m) => m.userId === authedUserId)) break;
+        if (!profiles.has(to)) {
+          sendJson(ws, { type: 'error', code: 'USER_NOT_FOUND', error: 'Пользователь не найден' });
+          break;
+        }
+        if (isBlockedEither(authedUserId, to)) {
+          sendJson(ws, { type: 'error', code: 'BLOCKED', error: 'Нельзя пригласить этого пользователя' });
+          break;
+        }
+        if (srv.members.some((m) => m.userId === to)) {
+          sendJson(ws, { type: 'error', code: 'ALREADY_MEMBER', error: 'Пользователь уже на сервере' });
+          break;
+        }
+        if ((srv.bannedUserIds || []).includes(to)) {
+          sendJson(ws, { type: 'error', code: 'SERVER_BANNED', error: 'Пользователь забанен на этом сервере' });
+          break;
+        }
+        if (srv.members.length >= MAX_MEMBERS_PER_SERVER) {
+          sendJson(ws, { type: 'error', code: 'SERVER_FULL', error: 'На сервере достигнут лимит участников' });
+          break;
+        }
+        // Replace any previous pending invite for the same server+target
+        for (const [iid, old] of Array.from(pendingServerInvites.entries())) {
+          if (old.serverId === srv.serverId && old.to === to) pendingServerInvites.delete(iid);
+        }
+        const inv = {
+          inviteId: randomHex(8),
+          serverId: srv.serverId,
+          serverName: srv.name,
+          serverIconColor: srv.iconColor || '#5865F2',
+          from: authedUserId,
+          fromName: me.displayName || 'Участник',
+          to,
+          wrappedKeyCt: String(msg.wrappedKeyCt || ''),
+          wrappedKeyNonce: String(msg.wrappedKeyNonce || ''),
+          ts: Date.now(),
+        };
+        pendingServerInvites.set(inv.inviteId, inv);
+        scheduleSave();
+        enqueueOrDeliver(to, { type: 'server_invite_received', invite: inv }, true);
+        sendJson(ws, { type: 'server_direct_invite_sent', inviteId: inv.inviteId, serverId: srv.serverId, to });
+        break;
+      }
+
+      case 'server_direct_invite_respond': {
+        const inviteId = String(msg.inviteId || '').trim();
+        const inv = pendingServerInvites.get(inviteId);
+        if (!inv || inv.to !== authedUserId) break;
+        pendingServerInvites.delete(inviteId);
+        const accepted = Boolean(msg.accepted);
+        if (!accepted) {
+          scheduleSave();
+          enqueueOrDeliver(inv.from, {
+            type: 'server_direct_invite_declined',
+            inviteId,
+            serverId: inv.serverId,
+            serverName: inv.serverName,
+            by: authedUserId,
+            byName: me?.displayName || 'Пользователь',
+          });
+          break;
+        }
+        const srv = servers.get(inv.serverId);
+        if (!srv) {
+          scheduleSave();
+          sendJson(ws, { type: 'error', code: 'SERVER_NOT_FOUND', error: 'Сервер был удалён' });
+          break;
+        }
+        if ((srv.bannedUserIds || []).includes(authedUserId)) {
+          scheduleSave();
+          sendJson(ws, { type: 'error', code: 'SERVER_BANNED', error: 'Вы забанены на этом сервере' });
+          break;
+        }
+        if (!srv.members.some((m) => m.userId === authedUserId)) {
+          if (srv.members.length >= MAX_MEMBERS_PER_SERVER) {
+            scheduleSave();
+            sendJson(ws, { type: 'error', code: 'SERVER_FULL', error: 'На сервере достигнут лимит участников' });
+            break;
+          }
+          srv.members.push({ userId: authedUserId, role: 'member', joinedAt: Date.now() });
+          srv.updatedAt = Date.now();
+          broadcastToServer(srv.serverId, { type: 'server_updated', server: serializeServer(srv) }, authedUserId);
+        }
+        scheduleSave();
+        const rooms = [];
+        for (const r of voiceRooms.values()) if (r.serverId === srv.serverId) rooms.push(serializeVoiceRoom(r));
+        sendJson(ws, {
+          type: 'server_joined',
+          server: serializeServer(srv),
+          voiceRooms: rooms,
+          wrappedKeyCt: inv.wrappedKeyCt,
+          wrappedKeyNonce: inv.wrappedKeyNonce,
+          from: inv.from,
+        });
+        break;
+      }
+
+      case 'server_member_role': {
+        const srv = servers.get(String(msg.serverId || ''));
+        const targetId = String(msg.userId || '');
+        const newRole = String(msg.role || '');
+        if (!srv || srv.ownerId !== authedUserId || targetId === srv.ownerId) break;
+        if (!['admin', 'moderator', 'member'].includes(newRole)) break;
+        const m = srv.members.find((x) => x.userId === targetId);
+        if (!m) break;
+        m.role = newRole;
+        srv.updatedAt = Date.now();
+        scheduleSave();
+        broadcastToServer(srv.serverId, { type: 'server_updated', server: serializeServer(srv) });
+        break;
+      }
+
+      case 'server_member_kick':
+      case 'server_member_ban': {
+        const srv = servers.get(String(msg.serverId || ''));
+        const targetId = String(msg.userId || '');
+        if (!srv || targetId === srv.ownerId || !canModerate(getMemberRole(srv, authedUserId))) break;
+        for (const ch of srv.channels) {
+          if (ch.voiceRoomId) removeUserFromVoiceRoom(ch.voiceRoomId, targetId);
+        }
+        srv.members = srv.members.filter((x) => x.userId !== targetId);
+        if (msg.type === 'server_member_ban') {
+          srv.bannedUserIds = Array.from(new Set([...(srv.bannedUserIds || []), targetId]));
+        }
+        srv.updatedAt = Date.now();
+        scheduleSave();
+        enqueueOrDeliver(targetId, { type: 'server_kicked', serverId: srv.serverId, banned: msg.type === 'server_member_ban' }, true);
+        broadcastToServer(srv.serverId, { type: 'server_updated', server: serializeServer(srv) });
+        break;
+      }
+
+      case 'channel_create': {
+        const srv = servers.get(String(msg.serverId || ''));
+        if (!srv || !canManageServer(getMemberRole(srv, authedUserId))) break;
+        if (srv.channels.length >= MAX_CHANNELS_PER_SERVER) break;
+        const type = msg.channelType === 'voice' ? 'voice' : 'text';
+        const rawName = String(msg.name || (type === 'voice' ? 'Голосовой' : 'новый-канал')).trim().slice(0, 36);
+        const name = type === 'text' ? rawName.toLowerCase().replace(/\s+/g, '-') : rawName;
+        const ch = {
+          channelId: `ch_${randomHex(5)}`,
+          serverId: srv.serverId,
+          name: name || 'канал',
+          type,
+          topic: String(msg.topic || '').slice(0, 120),
+          voiceRoomId: type === 'voice' ? randomHex(8) : undefined,
+          position: srv.channels.length,
+        };
+        srv.channels.push(ch);
+        srv.updatedAt = Date.now();
+        scheduleSave();
+        broadcastToServer(srv.serverId, { type: 'server_updated', server: serializeServer(srv) });
+        sendJson(ws, { type: 'channel_created', channel: ch });
+        break;
+      }
+
+      case 'channel_update': {
+        const srv = servers.get(String(msg.serverId || ''));
+        if (!srv || !canManageServer(getMemberRole(srv, authedUserId))) break;
+        const ch = srv.channels.find((c) => c.channelId === msg.channelId);
+        if (!ch) break;
+        if (typeof msg.name === 'string' && msg.name.trim()) ch.name = msg.name.trim().slice(0, 36);
+        if (typeof msg.topic === 'string') ch.topic = msg.topic.slice(0, 120);
+        srv.updatedAt = Date.now();
+        scheduleSave();
+        broadcastToServer(srv.serverId, { type: 'server_updated', server: serializeServer(srv) });
+        break;
+      }
+
+      case 'channel_delete': {
+        const srv = servers.get(String(msg.serverId || ''));
+        if (!srv || !canManageServer(getMemberRole(srv, authedUserId))) break;
+        const ch = srv.channels.find((c) => c.channelId === msg.channelId);
+        if (!ch) break;
+        if (ch.voiceRoomId) clearVoiceRoomAndNotify(ch.voiceRoomId, 'room_closed');
+        srv.channels = srv.channels.filter((c) => c.channelId !== ch.channelId);
+        channelHistory.delete(`${srv.serverId}:${ch.channelId}`);
+        srv.updatedAt = Date.now();
+        scheduleSave();
+        broadcastToServer(srv.serverId, { type: 'server_updated', server: serializeServer(srv) });
+        break;
+      }
+
+      // --- Channel Chat (E2EE) ---
+      case 'channel_msg': {
+        const serverId = String(msg.serverId || '');
+        const channelId = String(msg.channelId || '');
+        const srv = servers.get(serverId);
+        if (!srv || !srv.members.some((m) => m.userId === authedUserId)) break;
+        if (!msg.msgId || !msg.ciphertext || !msg.nonce) break;
+        const ct = String(msg.ciphertext);
+        const nonce = String(msg.nonce);
+        if (ct.length > MAX_CIPHERTEXT_LEN || nonce.length > 128) break;
+        const payload = {
+          type: 'channel_msg',
+          serverId,
+          channelId,
+          from: authedUserId,
+          fromName: me?.displayName || 'Участник',
+          fromAvatarColor: me?.avatarColor || '#5865F2',
+          msgId: String(msg.msgId),
+          ciphertext: ct,
+          nonce,
+          seq: Number(msg.seq || 0),
+          ts: Number(msg.ts || Date.now()),
+          reactions: {},
+          pinned: false,
+        };
+        appendHistory(channelHistory, `${serverId}:${channelId}`, payload);
+        broadcastToServer(serverId, payload);
+        break;
+      }
+
+      case 'channel_msg_edit': {
+        const serverId = String(msg.serverId || '');
+        const channelId = String(msg.channelId || '');
+        const srv = servers.get(serverId);
+        if (!srv || !srv.members.some((m) => m.userId === authedUserId)) break;
+        const ct = String(msg.ciphertext || '');
+        const nonce = String(msg.nonce || '');
+        const ts = Number(msg.ts || Date.now());
+        if (!msg.msgId || !ct || !nonce || ct.length > MAX_CIPHERTEXT_LEN) break;
+        const list = channelHistory.get(`${serverId}:${channelId}`);
+        if (list) {
+          const hit = list.find((m) => m.msgId === msg.msgId && m.from === authedUserId);
+          if (hit) { hit.editCiphertext = ct; hit.editNonce = nonce; hit.editedAt = ts; scheduleSave(); }
+        }
+        broadcastToServer(serverId, { type: 'channel_msg_edit', serverId, channelId, from: authedUserId, msgId: String(msg.msgId), ciphertext: ct, nonce, ts });
+        break;
+      }
+
+      case 'channel_msg_delete': {
+        const serverId = String(msg.serverId || '');
+        const channelId = String(msg.channelId || '');
+        const srv = servers.get(serverId);
+        const role = getMemberRole(srv, authedUserId);
+        if (!srv || !role) break;
+        const list = channelHistory.get(`${serverId}:${channelId}`);
+        const target = list?.find((m) => m.msgId === msg.msgId);
+        if (target && target.from !== authedUserId && !canModerate(role)) break;
+        if (list && target) {
+          const idx = list.indexOf(target);
+          if (idx >= 0) { list.splice(idx, 1); scheduleSave(); }
+        }
+        broadcastToServer(serverId, { type: 'channel_msg_delete', serverId, channelId, msgId: String(msg.msgId), from: authedUserId });
+        break;
+      }
+
+      case 'channel_reaction': {
+        const serverId = String(msg.serverId || '');
+        const channelId = String(msg.channelId || '');
+        const emoji = String(msg.emoji || '').slice(0, 12);
+        const msgId = String(msg.msgId || '');
+        const srv = servers.get(serverId);
+        if (!srv || !srv.members.some((m) => m.userId === authedUserId) || !emoji || !msgId) break;
+        const list = channelHistory.get(`${serverId}:${channelId}`);
+        const target = list?.find((m) => m.msgId === msgId);
+        let reactions = target?.reactions || {};
+        const arr = Array.isArray(reactions[emoji]) ? [...reactions[emoji]] : [];
+        const idx = arr.indexOf(authedUserId);
+        if (idx >= 0) arr.splice(idx, 1); else arr.push(authedUserId);
+        if (arr.length === 0) delete reactions[emoji]; else reactions[emoji] = arr;
+        if (target) { target.reactions = reactions; scheduleSave(); }
+        broadcastToServer(serverId, { type: 'channel_reaction', serverId, channelId, msgId, emoji, userId: authedUserId, active: idx < 0 });
+        break;
+      }
+
+      case 'channel_pin': {
+        const serverId = String(msg.serverId || '');
+        const channelId = String(msg.channelId || '');
+        const msgId = String(msg.msgId || '');
+        const srv = servers.get(serverId);
+        if (!srv || !srv.members.some((m) => m.userId === authedUserId) || !msgId) break;
+        const pinned = Boolean(msg.pinned);
+        const list = channelHistory.get(`${serverId}:${channelId}`);
+        const target = list?.find((m) => m.msgId === msgId);
+        if (target) { target.pinned = pinned; scheduleSave(); }
+        broadcastToServer(serverId, { type: 'channel_pin', serverId, channelId, msgId, pinned });
+        break;
+      }
+
+      case 'channel_typing': {
+        const serverId = String(msg.serverId || '');
+        const channelId = String(msg.channelId || '');
+        if (!servers.get(serverId)?.members.some((m) => m.userId === authedUserId)) break;
+        broadcastToServer(serverId, { type: 'channel_typing', serverId, channelId, userId: authedUserId, displayName: me?.displayName || 'Кто-то', active: Boolean(msg.active) }, authedUserId);
+        break;
+      }
+
+      case 'channel_history_req': {
+        const serverId = String(msg.serverId || '');
+        const channelId = String(msg.channelId || '');
+        const srv = servers.get(serverId);
+        if (!srv || !srv.members.some((m) => m.userId === authedUserId)) break;
+        sendJson(ws, { type: 'channel_history', serverId, channelId, messages: channelHistory.get(`${serverId}:${channelId}`) || [] });
+        break;
+      }
+
+      // --- Persistent Discord Voice Channels ---
+      case 'voice_join': {
+        const serverId = String(msg.serverId || '');
+        const channelId = String(msg.channelId || '');
+        const srv = servers.get(serverId);
+        const ch = srv?.channels.find((c) => c.channelId === channelId && c.type === 'voice');
+        if (!srv || !ch || !me || !srv.members.some((m) => m.userId === authedUserId)) break;
+        const roomId = ch.voiceRoomId;
+        removeUserFromAllVoiceRooms(authedUserId);
+        clearVoiceTimer(roomId, authedUserId);
+        let room = voiceRooms.get(roomId);
+        if (!room) {
+          room = { roomId, serverId, channelId, participants: new Map(), updatedAt: Date.now() };
+          voiceRooms.set(roomId, room);
+        }
+        room.participants.set(authedUserId, {
+          userId: authedUserId,
+          displayName: me.displayName,
+          avatarColor: me.avatarColor,
+          muted: Boolean(msg.muted),
+          deafened: Boolean(msg.deafened),
+          cameraOn: false,
+          screenOn: false,
+          joinedAt: Date.now(),
+        });
+        room.updatedAt = Date.now();
+        broadcastToServer(serverId, { type: 'voice_room_state', room: serializeVoiceRoom(room) });
+        break;
+      }
+
+      case 'voice_leave': {
+        const roomId = String(msg.roomId || '');
+        if (roomId) removeUserFromVoiceRoom(roomId, authedUserId);
+        else removeUserFromAllVoiceRooms(authedUserId);
+        break;
+      }
+
+      case 'voice_state_update': {
+        const roomId = String(msg.roomId || '');
+        const room = voiceRooms.get(roomId);
+        const p = room?.participants.get(authedUserId);
+        if (!room || !p) break;
+        if (msg.muted !== undefined) p.muted = Boolean(msg.muted);
+        if (msg.deafened !== undefined) p.deafened = Boolean(msg.deafened);
+        if (msg.cameraOn !== undefined) p.cameraOn = cameraEnabled ? Boolean(msg.cameraOn) : false;
+        if (msg.screenOn !== undefined) p.screenOn = Boolean(msg.screenOn);
+        if (typeof msg.screenLabel === 'string') p.screenLabel = msg.screenLabel.slice(0, 48);
+        room.updatedAt = Date.now();
+        broadcastToServer(room.serverId, { type: 'voice_room_state', room: serializeVoiceRoom(room) });
+        break;
+      }
+
+      case 'voice_check': {
+        const roomId = String(msg.roomId || '');
+        const room = voiceRooms.get(roomId);
+        if (room && room.participants.has(authedUserId)) {
+          clearVoiceTimer(roomId, authedUserId);
+          sendJson(ws, { type: 'voice_room_state', room: serializeVoiceRoom(room) });
+        } else {
+          sendJson(ws, { type: 'voice_kicked', roomId, reason: 'room_not_found' });
+        }
+        break;
+      }
+
+      case 'voice_rtc_signal': {
+        const roomId = String(msg.roomId || '');
+        const to = String(msg.to || '').trim();
+        const room = voiceRooms.get(roomId);
+        if (!room || !room.participants.has(authedUserId) || !room.participants.has(to)) break;
+        if (!msg.ciphertext || !msg.nonce) break;
+        const ct = String(msg.ciphertext);
+        if (ct.length > MAX_RTC_SIGNAL_BYTES) break;
+        const target = clients.get(to);
+        if (target && target.ws.readyState === 1) {
+          sendJson(target.ws, {
+            type: 'voice_rtc_signal',
+            roomId,
+            from: authedUserId,
+            ciphertext: ct,
+            nonce: String(msg.nonce),
+          });
+        }
+        break;
+      }
+
+      // --- 1-on-1 DM Calls ---
+      case 'call_start': {
+        const to = String(msg.to || '').trim();
+        const callId = String(msg.callId || randomHex(8)).slice(0, 16).padEnd(16, '0');
+        if (!to || to === authedUserId || !me) break;
+        if (!areFriends(authedUserId, to) || isBlockedEither(authedUserId, to)) {
+          sendJson(ws, { type: 'error', code: 'NOT_FRIENDS', error: 'Сначала добавьтесь в друзья и дождитесь подтверждения' });
+          break;
+        }
+        activeDmCalls.set(callId, { callId, a: authedUserId, b: to, accepted: false, createdAt: Date.now(), lastFrameAt: Date.now() });
+        const delivered = enqueueOrDeliver(to, {
+          type: 'call_incoming',
+          callId,
+          from: authedUserId,
+          fromName: me.displayName,
+          fromAvatarColor: me.avatarColor,
+          ephemeralPub: String(msg.ephemeralPub || ''),
+          ephemeralSig: String(msg.ephemeralSig || ''),
+          ts: Date.now(),
+        }, false);
+        sendJson(ws, { type: 'call_ringing', callId, to, peerOnline: delivered.deliveredOnline });
+        break;
+      }
+
+      case 'call_accept': {
+        const callId = String(msg.callId || '');
+        const s = activeDmCalls.get(callId);
+        if (!s || s.b !== authedUserId) break;
+        s.accepted = true;
+        s.lastFrameAt = Date.now();
+        enqueueOrDeliver(s.a, {
+          type: 'call_accepted',
+          callId,
+          from: authedUserId,
+          ephemeralPub: String(msg.ephemeralPub || ''),
+          ephemeralSig: String(msg.ephemeralSig || ''),
+          ts: Date.now(),
+        });
+        break;
+      }
+
+      case 'call_reject':
+      case 'call_hangup': {
+        const callId = String(msg.callId || '');
+        const s = activeDmCalls.get(callId);
+        if (!s || (s.a !== authedUserId && s.b !== authedUserId)) break;
+        const peerId = s.a === authedUserId ? s.b : s.a;
+        clearAllDmTimers(callId);
+        activeDmCalls.delete(callId);
+        enqueueOrDeliver(peerId, { type: msg.type, callId, from: authedUserId, reason: String(msg.reason || ''), ts: Date.now() });
+        break;
+      }
+
+      case 'call_check': {
+        const callId = String(msg.callId || '');
+        const s = activeDmCalls.get(callId);
+        if (!s || (s.a !== authedUserId && s.b !== authedUserId)) {
+          sendJson(ws, { type: 'call_hangup', callId, reason: 'call_not_found' });
+        } else {
+          s.lastFrameAt = Date.now();
+          const peerId = s.a === authedUserId ? s.b : s.a;
+          sendJson(ws, { type: 'call_alive', callId, peerOnline: Boolean(clients.get(peerId)?.ws?.readyState === 1) });
+        }
+        break;
+      }
+
+      case 'call_ice': {
+        const callId = String(msg.callId || '');
+        const s = activeDmCalls.get(callId);
+        if (!s || (s.a !== authedUserId && s.b !== authedUserId) || msg.candidate == null) break;
+        if (JSON.stringify(msg.candidate).length > MAX_RTC_SIGNAL_BYTES) break;
+        const peerId = s.a === authedUserId ? s.b : s.a;
+        enqueueOrDeliver(peerId, { type: 'call_ice', callId, from: authedUserId, candidate: msg.candidate });
+        break;
+      }
+
+      default:
+        break;
+    }
+  });
+
+  ws.on('close', () => {
+    clearTimeout(authTimer);
+    if (clientIp) {
+      const next = (ipWsCounts.get(clientIp) || 1) - 1;
+      if (next <= 0) ipWsCounts.delete(clientIp); else ipWsCounts.set(clientIp, next);
+    }
+    if (!authedUserId) return;
+    const current = clients.get(authedUserId);
+    // CRITICAL race guard: never drop a newer authenticated socket!
+    if (current && current.ws !== ws) return;
+    if (current && current.ws === ws) {
+      clients.delete(authedUserId);
+      const prof = profiles.get(authedUserId);
+      if (prof) { prof.updatedAt = Date.now(); scheduleSave(); }
+      broadcastPresence(authedUserId);
+    }
+
+    const uid = authedUserId;
+    for (const [cid, s] of activeDmCalls.entries()) {
+      if (s.a !== uid && s.b !== uid) continue;
+      const peerId = s.a === uid ? s.b : s.a;
+      const key = `${cid}:${uid}`;
+      if (dmTimers.has(key)) continue;
+      if (s.accepted) {
+        enqueueOrDeliver(peerId, { type: 'call_reconnecting', callId: cid, from: uid, graceSec: 25, ts: Date.now() });
+      }
+      dmTimers.set(key, setTimeout(() => {
+        dmTimers.delete(key);
+        if (clients.has(uid) || !activeDmCalls.has(cid)) return;
+        clearAllDmTimers(cid);
+        activeDmCalls.delete(cid);
+        enqueueOrDeliver(peerId, { type: 'call_hangup', callId: cid, from: uid, reason: 'peer_disconnected', ts: Date.now() });
+      }, s.accepted ? RECONNECT_GRACE_MS : RING_GRACE_MS));
+    }
+
+    for (const [rid, room] of voiceRooms.entries()) {
+      if (!room.participants.has(uid)) continue;
+      const key = `${rid}:${uid}`;
+      if (voiceTimers.has(key)) continue;
+      voiceTimers.set(key, setTimeout(() => {
+        voiceTimers.delete(key);
+        if (clients.has(uid)) return;
+        removeUserFromVoiceRoom(rid, uid);
+      }, RECONNECT_GRACE_MS));
+    }
+  });
+});
+
+// Cleanup & heartbeat
+setInterval(() => {
+  const now = Date.now();
+  refreshDateKeys(now);
+  for (const [uid, items] of offlineQueue.entries()) {
+    const fresh = items.filter((it) => now - (it.ts || 0) < QUEUE_TTL_MS);
+    if (fresh.length === 0) offlineQueue.delete(uid);
+    else if (fresh.length !== items.length) offlineQueue.set(uid, fresh);
+  }
+  for (const [mid, m] of Array.from(mediaIndex.entries())) {
+    if (now - (m.createdAt || 0) > MEDIA_TTL_MS) removeMediaBlob(mid);
+  }
+  for (const [ip, b] of aiRateBuckets.entries()) {
+    if (now > b.resetAt) aiRateBuckets.delete(ip);
+  }
+  for (const [uid, b] of inviteRateBuckets.entries()) {
+    if (now > b.resetAt) inviteRateBuckets.delete(uid);
+  }
+}, 30_000);
+
+setInterval(() => {
+  for (const ws of wss.clients) {
+    if (ws.isAlive === false) { ws.terminate(); continue; }
+    ws.isAlive = false;
+    try { ws.ping(); } catch {}
+  }
+}, 20_000);
+
+async function flushAndExit() {
+  if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+  saveLocalStore();
+  if (fcmServiceAccount) await saveCloudStore();
+  process.exit(0);
+}
+process.on('SIGTERM', flushAndExit);
+process.on('SIGINT', flushAndExit);
+
+async function startServer() {
+  loadLocalStore();
+  await loadCloudStore();
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`SemCord Relay v${SERVER_VERSION} listening on :${PORT} (region=${REGION}, cloudStore=${cloudStoreOk}, staticWeb=${Boolean(PUBLIC_WEB_DIR)})`);
+    if (PUBLIC_SELF_URL) {
+      setInterval(async () => {
+        if (!isInsidePingWindow(Date.now(), pingSchedule)) return;
+        try {
+          const r = await fetchWithTimeout(`${PUBLIC_SELF_URL}/health`, {}, 5000);
+          lastSelfPingAt = Date.now();
+          lastSelfPingOk = Boolean(r?.ok);
+        } catch {
+          lastSelfPingAt = Date.now();
+          lastSelfPingOk = false;
+        }
+      }, SELF_PING_INTERVAL_MS);
+    }
+  });
+}
+
+startServer();
