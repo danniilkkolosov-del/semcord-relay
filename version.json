@@ -1,8 +1,8 @@
 {
     "version":  "1.0.0",
-    "build":  3,
-    "sha256":  "4eebdc673ea2e2d91f80fc40f63ddbc4d7ba5aca7d82684e6addaa47fbd9ba15",
-    "sizeBytes":  67940828,
+    "build":  4,
+    "sha256":  "3bb5ffdeab6bf684518be233171c0dfde78cd2434cf30ed79692c35e5d27bd8e",
+    "sizeBytes":  67943941,
     "downloadUrl":  "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.0.0/SemCord-Portable-1.0.0.exe",
-    "changelog":  "Cloud relay live (Render + Firestore), mutual friends, server invite confirm, admin broadcasts \u0026 updates, low-RAM optimization"
+    "changelog":  "Security \u0026 Krisp AI audio audit, 40ms Opus fix, smooth animations, low-RAM desktop sandbox"
 }

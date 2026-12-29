@@ -95,6 +95,10 @@ const channelHistory = new Map();   // `${serverId}:${channelId}` -> Array<encry
 const voiceRooms = new Map();       // roomId -> { roomId, serverId, channelId, participants: Map(userId -> state), updatedAt }
 const ipWsCounts = new Map();
 const aiRateBuckets = new Map();
+const lookupRateBuckets = new Map();
+const SHA256_RE = /^[a-f0-9]{64}$/;
+const PENDING_FRIEND_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const PENDING_SERVER_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 
 const mediaIndex = new Map();       // mediaId -> { owner, pending, serverId, isDmVoice, size, createdAt }
 const mediaCache = new Map();       // mediaId -> Buffer (LRU)
@@ -384,6 +388,7 @@ function sendHttpJson(res, status, obj) {
   const body = JSON.stringify(obj);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
+    'X-Content-Type-Options': 'nosniff',
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, X-User-Id, X-Ts, X-Signature, X-Admin-Token, X-AI-Api-Key, X-Media-Id, X-Server-Id, X-To-Peer, X-Dm-Voice',
@@ -1342,7 +1347,7 @@ const server = http.createServer(async (req, res) => {
     }
     return sendHttpJson(res, 200, {
       version: SERVER_VERSION,
-      build: 1,
+      build: 4,
       downloadUrl: '',
       sha256: '',
       changelog: '',
@@ -1407,6 +1412,9 @@ const server = http.createServer(async (req, res) => {
         safeServerId = serverId;
         pending = srv.members.map((m) => m.userId).filter((u) => u !== userId);
       } else if (toPeer) {
+        if (!profiles.has(toPeer) || bannedUsers.has(toPeer) || !areFriends(userId, toPeer) || isBlockedEither(userId, toPeer)) {
+          return sendHttpJson(res, 403, { ok: false, error: 'Recipient not allowed' });
+        }
         pending = [toPeer];
       }
 
@@ -1432,6 +1440,7 @@ const server = http.createServer(async (req, res) => {
       const ts = Number(body.ts || 0);
       const signature = String(body.signature || '').trim();
       if (!userId || !ts || !signature) return sendHttpJson(res, 400, { ok: false, error: 'Missing ack fields' });
+      if (!isAccessAllowed(userId)) return sendHttpJson(res, 403, { ok: false, error: 'Access denied' });
       if (Math.abs(Date.now() - ts) > 5 * 60 * 1000) return sendHttpJson(res, 400, { ok: false, error: 'Timestamp expired' });
       if (!verifyUserSignature(userId, `semcord-media-ack:${userId}:${mediaId}:${ts}`, signature)) {
         return sendHttpJson(res, 403, { ok: false, error: 'Invalid ack signature' });
@@ -1655,6 +1664,9 @@ const server = http.createServer(async (req, res) => {
         if (!ver || (downloadUrl && !downloadUrl.startsWith('https://'))) {
           return sendHttpJson(res, 400, { ok: false, error: 'Укажите версию и HTTPS-ссылку на .exe' });
         }
+        if (downloadUrl && !SHA256_RE.test(sha256)) {
+          return sendHttpJson(res, 400, { ok: false, error: 'Укажите корректную SHA-256 сумму (64 hex-символа)' });
+        }
         updateManifest = {
           version: ver,
           build,
@@ -1838,7 +1850,19 @@ wss.on('connection', (ws, req) => {
     if (!authedUserId) {
       if (msg.type !== 'auth') return sendJson(ws, { type: 'error', code: 'UNAUTHENTICATED' });
       const { userId, x25519Pub, ed25519Pub, displayName, avatarColor, signature, status, customStatus } = msg;
-      if (!userId || !x25519Pub || !ed25519Pub || !signature) {
+      if (
+        typeof userId !== 'string' ||
+        typeof x25519Pub !== 'string' ||
+        typeof ed25519Pub !== 'string' ||
+        typeof signature !== 'string' ||
+        !userId ||
+        !x25519Pub ||
+        !ed25519Pub ||
+        !signature ||
+        x25519Pub.length > 128 ||
+        ed25519Pub.length > 128 ||
+        signature.length > 160
+      ) {
         sendJson(ws, { type: 'auth_error', error: 'Missing auth fields' });
         ws.close(4002, 'Invalid auth');
         return;
@@ -2038,9 +2062,19 @@ wss.on('connection', (ws, req) => {
       }
 
       case 'user_lookup': {
-        const uid = String(msg.userId || '').trim();
+        const nowLk = Date.now();
+        const lb = lookupRateBuckets.get(authedUserId);
+        if (!lb || nowLk > lb.resetAt) {
+          lookupRateBuckets.set(authedUserId, { count: 1, resetAt: nowLk + 60_000 });
+        } else if (lb.count >= 20) {
+          sendJson(ws, { type: 'error', code: 'RATE_LIMIT', error: 'Слишком много поисков. Подождите минуту.' });
+          break;
+        } else {
+          lb.count++;
+        }
+        const uid = String(msg.userId || '').trim().toLowerCase();
         const prof = profiles.get(uid);
-        if (!prof) {
+        if (!prof || bannedUsers.has(uid) || deletedUsers.has(uid)) {
           sendJson(ws, { type: 'user_lookup_result', ok: false, userId: uid });
         } else {
           sendJson(ws, {
@@ -2066,7 +2100,7 @@ wss.on('connection', (ws, req) => {
         const to = String(msg.to || '').trim();
         if (!to || to === authedUserId || !me) break;
         const targetProf = profiles.get(to);
-        if (!targetProf) {
+        if (!targetProf || bannedUsers.has(to) || deletedUsers.has(to)) {
           sendJson(ws, { type: 'error', code: 'USER_NOT_FOUND', error: 'Пользователь не найден на сервере' });
           break;
         }
@@ -2399,6 +2433,7 @@ wss.on('connection', (ws, req) => {
         }
         srv.members = srv.members.filter((m) => m.userId !== authedUserId);
         if (srv.members.length === 0) {
+          cleanupServerResources(srv);
           servers.delete(srv.serverId);
         } else {
           if (srv.ownerId === authedUserId) {
@@ -2475,8 +2510,12 @@ wss.on('connection', (ws, req) => {
         const srv = servers.get(String(msg.serverId || ''));
         const to = String(msg.to || '').trim();
         if (!srv || !to || !me || !srv.members.some((m) => m.userId === authedUserId)) break;
-        if (!profiles.has(to)) {
+        if (!profiles.has(to) || bannedUsers.has(to) || deletedUsers.has(to)) {
           sendJson(ws, { type: 'error', code: 'USER_NOT_FOUND', error: 'Пользователь не найден' });
+          break;
+        }
+        if (!areFriends(authedUserId, to)) {
+          sendJson(ws, { type: 'error', code: 'NOT_FRIENDS', error: 'Приглашать напрямую можно только друзей' });
           break;
         }
         if (isBlockedEither(authedUserId, to)) {
@@ -2859,11 +2898,15 @@ wss.on('connection', (ws, req) => {
       // --- 1-on-1 DM Calls ---
       case 'call_start': {
         const to = String(msg.to || '').trim();
-        const callId = String(msg.callId || randomHex(8)).slice(0, 16).padEnd(16, '0');
+        let callId = String(msg.callId || randomHex(8)).slice(0, 16).padEnd(16, '0');
         if (!to || to === authedUserId || !me) break;
         if (!areFriends(authedUserId, to) || isBlockedEither(authedUserId, to)) {
           sendJson(ws, { type: 'error', code: 'NOT_FRIENDS', error: 'Сначала добавьтесь в друзья и дождитесь подтверждения' });
           break;
+        }
+        const existingCall = activeDmCalls.get(callId);
+        if (existingCall && existingCall.a !== authedUserId && existingCall.b !== authedUserId) {
+          callId = randomHex(8);
         }
         activeDmCalls.set(callId, { callId, a: authedUserId, b: to, accepted: false, createdAt: Date.now(), lastFrameAt: Date.now() });
         const delivered = enqueueOrDeliver(to, {
@@ -3002,6 +3045,27 @@ setInterval(() => {
   }
   for (const [uid, b] of inviteRateBuckets.entries()) {
     if (now > b.resetAt) inviteRateBuckets.delete(uid);
+  }
+  for (const [uid, b] of lookupRateBuckets.entries()) {
+    if (now > b.resetAt) lookupRateBuckets.delete(uid);
+  }
+  for (const [ip, f] of adminFails.entries()) {
+    if (now > f.until) adminFails.delete(ip);
+  }
+  for (const [uid, q] of mediaQuota.entries()) {
+    if (now - (q.dayStart || 0) > 24 * 60 * 60 * 1000) mediaQuota.delete(uid);
+  }
+  for (const [iid, inv] of Array.from(pendingFriendInvites.entries())) {
+    if (now - (inv.ts || 0) > PENDING_FRIEND_TTL_MS) pendingFriendInvites.delete(iid);
+  }
+  for (const [iid, inv] of Array.from(pendingServerInvites.entries())) {
+    if (now - (inv.ts || 0) > PENDING_SERVER_TTL_MS) pendingServerInvites.delete(iid);
+  }
+  for (const [code, inv] of Array.from(serverInvites.entries())) {
+    if (inv.expiresAt && now > inv.expiresAt) serverInvites.delete(code);
+  }
+  for (const [tokKey, sess] of Array.from(adminSessions.entries())) {
+    if (now > (sess.expiresAt || 0)) adminSessions.delete(tokKey);
   }
 }, 30_000);
 
