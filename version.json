@@ -1,8 +1,8 @@
 {
     "version":  "1.0.0",
-    "build":  2,
-    "sha256":  "87801653a0d76df9db53ccdda1d83a4a76354cabda6e7c6245b182dcab44fee0",
-    "sizeBytes":  74661623,
+    "build":  3,
+    "sha256":  "4eebdc673ea2e2d91f80fc40f63ddbc4d7ba5aca7d82684e6addaa47fbd9ba15",
+    "sizeBytes":  67940828,
     "downloadUrl":  "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.0.0/SemCord-Portable-1.0.0.exe",
-    "changelog":  "Admin panel overhaul, camera toggle, v2 backups, chat timestamps, bug fixes"
+    "changelog":  "Cloud relay live (Render + Firestore), mutual friends, server invite confirm, admin broadcasts \u0026 updates, low-RAM optimization"
 }

@@ -111,6 +111,8 @@ const usage = new Map();            // userId -> { mo, dy, call, chat, media, da
 const serverTraffic = { mo: '', outBytes: 0, inBytes: 0, dy: '', dayOut: 0 };
 let closedMode = false;
 let cameraEnabled = false;
+let latestAnnouncement = null;    // { id, text, level: 'info'|'warning'|'update', at }
+let updateManifest = null;        // { version, build, downloadUrl, sha256, sizeBytes, changelog, forceUpdate, publishedAt }
 let adminUserId = ADMIN_USER_ID_ENV;
 let pingSchedule = { enabled: true, startHour: 10, endHour: 3, tzOffsetHours: 7 };
 let lastSelfPingAt = 0;
@@ -534,6 +536,8 @@ function exportSnapshot() {
       adminUserId,
       closedMode,
       cameraEnabled,
+      latestAnnouncement,
+      updateManifest,
       bannedUsers: Object.fromEntries(bannedUsers),
       deletedUsers: Object.fromEntries(deletedUsers),
       approvedUsers: Array.from(approvedUsers),
@@ -575,6 +579,8 @@ function applySnapshot(snap) {
     }
     closedMode = Boolean(snap.admin.closedMode);
     cameraEnabled = Boolean(snap.admin.cameraEnabled);
+    latestAnnouncement = snap.admin.latestAnnouncement || null;
+    updateManifest = snap.admin.updateManifest || null;
     loadMap(bannedUsers, snap.admin.bannedUsers);
     loadMap(deletedUsers, snap.admin.deletedUsers);
     approvedUsers.clear();
@@ -1111,6 +1117,8 @@ function buildAdminStats() {
       cloudStoreOk,
       closedMode,
       cameraEnabled,
+      latestAnnouncement,
+      updateManifest,
       pingSchedule: {
         enabled: Boolean(pingSchedule.enabled),
         startHour: clampHour(pingSchedule.startHour, 10),
@@ -1319,11 +1327,25 @@ const server = http.createServer(async (req, res) => {
       supportsMedia: true,
       supportsAdmin: PASSWORD_PRESENT,
       cameraEnabled,
+      latestVersion: updateManifest?.version || SERVER_VERSION,
       cloudStoreOk,
       onlineUsers: clients.size,
       serversTotal: servers.size,
       activeVoiceRooms: voiceRooms.size,
       ts: Date.now(),
+    });
+  }
+
+  if (req.method === 'GET' && pathname === '/api/version.json') {
+    if (updateManifest && updateManifest.version) {
+      return sendHttpJson(res, 200, updateManifest);
+    }
+    return sendHttpJson(res, 200, {
+      version: SERVER_VERSION,
+      build: 1,
+      downloadUrl: '',
+      sha256: '',
+      changelog: '',
     });
   }
 
@@ -1607,6 +1629,45 @@ const server = http.createServer(async (req, res) => {
         };
         saveLocalStore();
         scheduleSave();
+      } else if (action === 'send_broadcast') {
+        const text = String(body.text || '').trim().slice(0, 400);
+        if (!text) return sendHttpJson(res, 400, { ok: false, error: 'Введите текст рассылки' });
+        const level = ['info', 'warning', 'update'].includes(body.level) ? body.level : 'info';
+        const announcement = { id: randomHex(6), text, level, at: Date.now() };
+        if (targetId) {
+          enqueueOrDeliver(targetId, { type: 'admin_broadcast', announcement }, true);
+        } else {
+          latestAnnouncement = announcement;
+          broadcastGlobal({ type: 'admin_broadcast', announcement });
+          saveLocalStore();
+          scheduleSave();
+        }
+      } else if (action === 'clear_broadcast') {
+        latestAnnouncement = null;
+        broadcastGlobal({ type: 'admin_broadcast', cleared: true });
+        saveLocalStore();
+        scheduleSave();
+      } else if (action === 'set_update_manifest') {
+        const ver = String(body.version || '').trim().slice(0, 24);
+        const build = Math.max(1, Math.floor(Number(body.build || 1)));
+        const downloadUrl = String(body.downloadUrl || '').trim().slice(0, 500);
+        const sha256 = String(body.sha256 || '').trim().toLowerCase().slice(0, 64);
+        if (!ver || (downloadUrl && !downloadUrl.startsWith('https://'))) {
+          return sendHttpJson(res, 400, { ok: false, error: 'Укажите версию и HTTPS-ссылку на .exe' });
+        }
+        updateManifest = {
+          version: ver,
+          build,
+          downloadUrl,
+          sha256,
+          sizeBytes: Math.max(0, Number(body.sizeBytes || 0)),
+          changelog: String(body.changelog || '').trim().slice(0, 400),
+          forceUpdate: Boolean(body.forceUpdate),
+          publishedAt: Date.now(),
+        };
+        broadcastGlobal({ type: 'update_available', manifest: updateManifest });
+        saveLocalStore();
+        scheduleSave();
       } else {
         return sendHttpJson(res, 400, { ok: false, error: 'Unknown action' });
       }
@@ -1871,6 +1932,8 @@ wss.on('connection', (ws, req) => {
         supportsMedia: true,
         supportsAdmin: PASSWORD_PRESENT,
         cameraEnabled,
+        announcement: latestAnnouncement,
+        updateManifest,
         isAdmin: Boolean(adminUserId && userId === adminUserId),
         servers: myServers,
         voiceRooms: activeRooms,
