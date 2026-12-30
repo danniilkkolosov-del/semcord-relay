@@ -1,8 +1,8 @@
 {
-    "version":  "1.1.3",
-    "build":  9,
-    "sha256":  "57a32a833ae191650f4a202519e31d6185829c7a1dcee0669c112beff036727f",
-    "sizeBytes":  68186863,
-    "downloadUrl":  "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.1.3/SemCord-Setup-1.1.3.exe",
-    "changelog":  "Закрытие плашек рассылки и обновлений сохраняется после перезапуска, добавлен крестик на баннер обновления, защита от пустой публикации обновления и кнопка «Скрыть обновление» в админке."
+    "version":  "1.1.4",
+    "build":  10,
+    "sha256":  "773079e110307ce20bbe4bb9e71a35598769c4f0351232e7fff7b0a1d47191e0",
+    "sizeBytes":  68187716,
+    "downloadUrl":  "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.1.4/SemCord-Setup-1.1.4.exe",
+    "changelog":  "Автоопределение любого ИИ-ключа и модели через сервер в ЕС (без VPN в РФ), исправлено живое переключение шумоподавления в тесте микрофона и маршрутизация выбранных устройств ввода/вывода (включая самопрослушку, звуки и демку экрана)."
 }

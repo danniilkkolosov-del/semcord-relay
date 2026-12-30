@@ -8,8 +8,8 @@ import { WebSocketServer } from 'ws';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 7860);
 const REGION = process.env.SEMCORD_REGION || 'EU-Frankfurt';
-const SERVER_VERSION = '1.1.3';
-const SERVER_BUILD = 9;
+const SERVER_VERSION = '1.1.4';
+const SERVER_BUILD = 10;
 const STORE_PATH = process.env.SEMCORD_STORE_PATH || path.join(__dirname, 'data', 'semcord_store.json');
 const MEDIA_DIR = process.env.SEMCORD_MEDIA_DIR || path.join(path.dirname(STORE_PATH), 'media');
 const AVATAR_DIR = process.env.SEMCORD_AVATAR_DIR || path.join(path.dirname(STORE_PATH), 'avatars');
@@ -78,7 +78,123 @@ const ALLOWED_AI_HOSTS = new Set([
   'generativelanguage.googleapis.com',
   'api.cerebras.ai',
   'api.together.xyz',
+  'api.anthropic.com',
+  'api.mistral.ai',
+  'api.x.ai',
 ]);
+
+const AI_DETECT_PROVIDERS = [
+  {
+    id: 'groq',
+    label: 'Groq',
+    modelsUrl: 'https://api.groq.com/openai/v1/models',
+    chatUrl: 'https://api.groq.com/openai/v1/chat/completions',
+    defaultModel: 'llama-3.3-70b-versatile',
+    preferred: ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant', 'qwen/qwen3-32b', 'gemma2-9b-it'],
+  },
+  {
+    id: 'gemini',
+    label: 'Google Gemini',
+    modelsUrl: 'https://generativelanguage.googleapis.com/v1beta/openai/models',
+    chatUrl: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
+    defaultModel: 'gemini-2.5-flash',
+    preferred: ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash', 'gemini-1.5-flash'],
+  },
+  {
+    id: 'openrouter',
+    label: 'OpenRouter',
+    modelsUrl: 'https://openrouter.ai/api/v1/models',
+    chatUrl: 'https://openrouter.ai/api/v1/chat/completions',
+    defaultModel: 'meta-llama/llama-3.3-70b-instruct:free',
+    preferred: ['meta-llama/llama-3.3-70b-instruct:free', 'google/gemini-2.0-flash-exp:free', 'deepseek/deepseek-chat:free', 'openai/gpt-4o-mini'],
+  },
+  {
+    id: 'openai',
+    label: 'OpenAI',
+    modelsUrl: 'https://api.openai.com/v1/models',
+    chatUrl: 'https://api.openai.com/v1/chat/completions',
+    defaultModel: 'gpt-4o-mini',
+    preferred: ['gpt-4o-mini', 'gpt-4.1-mini', 'gpt-4o', 'gpt-4.1'],
+  },
+  {
+    id: 'deepseek',
+    label: 'DeepSeek',
+    modelsUrl: 'https://api.deepseek.com/v1/models',
+    chatUrl: 'https://api.deepseek.com/v1/chat/completions',
+    defaultModel: 'deepseek-chat',
+    preferred: ['deepseek-chat', 'deepseek-reasoner'],
+  },
+  {
+    id: 'anthropic',
+    label: 'Anthropic Claude',
+    modelsUrl: 'https://api.anthropic.com/v1/models',
+    chatUrl: 'https://api.anthropic.com/v1/messages',
+    defaultModel: 'claude-3-5-haiku-latest',
+    preferred: ['claude-3-5-haiku-latest', 'claude-sonnet-4-20250514', 'claude-3-5-sonnet-latest'],
+  },
+  {
+    id: 'cerebras',
+    label: 'Cerebras',
+    modelsUrl: 'https://api.cerebras.ai/v1/models',
+    chatUrl: 'https://api.cerebras.ai/v1/chat/completions',
+    defaultModel: 'llama-3.3-70b',
+    preferred: ['llama-3.3-70b', 'llama3.1-8b'],
+  },
+  {
+    id: 'xai',
+    label: 'xAI Grok',
+    modelsUrl: 'https://api.x.ai/v1/models',
+    chatUrl: 'https://api.x.ai/v1/chat/completions',
+    defaultModel: 'grok-3-mini',
+    preferred: ['grok-3-mini', 'grok-3', 'grok-2-latest'],
+  },
+  {
+    id: 'mistral',
+    label: 'Mistral AI',
+    modelsUrl: 'https://api.mistral.ai/v1/models',
+    chatUrl: 'https://api.mistral.ai/v1/chat/completions',
+    defaultModel: 'mistral-small-latest',
+    preferred: ['mistral-small-latest', 'mistral-medium-latest', 'open-mistral-nemo'],
+  },
+  {
+    id: 'together',
+    label: 'Together AI',
+    modelsUrl: 'https://api.together.xyz/v1/models',
+    chatUrl: 'https://api.together.xyz/v1/chat/completions',
+    defaultModel: 'meta-llama/Llama-3.3-70B-Instruct-Turbo',
+    preferred: ['meta-llama/Llama-3.3-70B-Instruct-Turbo', 'Qwen/Qwen2.5-72B-Instruct-Turbo'],
+  },
+];
+
+function guessProviderOrder(apiKey) {
+  const k = String(apiKey || '').trim();
+  const find = (id) => AI_DETECT_PROVIDERS.find((p) => p.id === id);
+  const first = [];
+  if (k.startsWith('gsk_')) first.push(find('groq'));
+  else if (k.startsWith('AIza')) first.push(find('gemini'));
+  else if (k.startsWith('sk-or-')) first.push(find('openrouter'));
+  else if (k.startsWith('sk-ant-')) first.push(find('anthropic'));
+  else if (k.startsWith('csk-')) first.push(find('cerebras'));
+  else if (k.startsWith('xai-')) first.push(find('xai'));
+  else if (k.startsWith('sk-proj-') || k.startsWith('sk-svcacct-')) first.push(find('openai'));
+  else if (k.startsWith('sk-')) first.push(find('openai'), find('deepseek'), find('openrouter'));
+  else first.push(find('mistral'), find('together'), find('groq'), find('gemini'));
+  const seen = new Set(first.filter(Boolean).map((p) => p.id));
+  return [...first.filter(Boolean), ...AI_DETECT_PROVIDERS.filter((p) => !seen.has(p.id))];
+}
+
+function pickChatModels(provider, rawList) {
+  const badRe = /whisper|embed|tts|audio|image|imagen|veo|moderation|dall-e|babbage|davinci|realtime|transcribe|rerank|guard|sora/i;
+  const ids = rawList
+    .map((m) => String(m?.id || m?.name || '').replace(/^models\//, '').trim())
+    .filter((id) => id && !badRe.test(id));
+  const unique = [...new Set(ids)];
+  const preferredHits = provider.preferred.filter((m) => unique.includes(m));
+  const picked = preferredHits.length ? preferredHits[0] : (unique[0] || provider.defaultModel);
+  const rest = unique.filter((m) => !preferredHits.includes(m)).slice(0, 12);
+  const models = [...new Set([picked, ...preferredHits, ...rest])].slice(0, 16);
+  return { model: picked, models };
+}
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -2349,14 +2465,51 @@ const server = http.createServer(async (req, res) => {
       const apiKey = String(req.headers['x-ai-api-key'] || '').trim() || (targetUrl.hostname === 'api.groq.com' ? SERVER_AI_API_KEY : '');
       if (!apiKey) return sendHttpJson(res, 400, { ok: false, error: 'Missing API key' });
       const rawTemp = typeof body.temperature === 'number' && Number.isFinite(body.temperature) ? body.temperature : 0.7;
+      const messages = Array.isArray(body.messages) ? body.messages.slice(0, 12) : [];
+      const model = String(body.model || '').slice(0, 80);
+      const maxTokens = Math.min(Math.max(Number(body.max_tokens || 600), 64), 1200);
+      const temperature = Math.max(0, Math.min(2, rawTemp));
+
+      if (targetUrl.hostname === 'api.anthropic.com') {
+        const sysMsg = messages.filter((m) => m?.role === 'system').map((m) => String(m?.content || '')).join('\n').trim();
+        const chatMsgs = messages
+          .filter((m) => m?.role !== 'system')
+          .map((m) => ({ role: m?.role === 'assistant' ? 'assistant' : 'user', content: String(m?.content || '') }));
+        const upstream = await fetchWithTimeout(targetUrl.toString(), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-api-key': apiKey,
+            'anthropic-version': '2023-06-01',
+          },
+          body: JSON.stringify({
+            model,
+            system: sysMsg || undefined,
+            messages: chatMsgs.length ? chatMsgs : [{ role: 'user', content: 'Привет' }],
+            max_tokens: maxTokens,
+            temperature: Math.min(1, temperature),
+          }),
+        }, 25000);
+        const data = await upstream.json().catch(() => ({}));
+        if (!upstream.ok) {
+          return sendHttpJson(res, upstream.status, { ok: false, error: data?.error?.message || `Anthropic HTTP ${upstream.status}` });
+        }
+        const text = String(data?.content?.map((c) => c?.text || '').join('') || '').trim();
+        return sendHttpJson(res, 200, { choices: [{ message: { content: text } }] });
+      }
+
       const upstream = await fetchWithTimeout(targetUrl.toString(), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+          ...(targetUrl.hostname === 'openrouter.ai' ? { 'HTTP-Referer': PUBLIC_SELF_URL || 'https://semcord-relay.onrender.com', 'X-Title': 'SemCord' } : {}),
+        },
         body: JSON.stringify({
-          model: String(body.model || '').slice(0, 80),
-          messages: Array.isArray(body.messages) ? body.messages.slice(0, 12) : [],
-          max_tokens: Math.min(Math.max(Number(body.max_tokens || 600), 64), 1200),
-          temperature: Math.max(0, Math.min(2, rawTemp)),
+          model,
+          messages,
+          max_tokens: maxTokens,
+          temperature,
         }),
       }, 25000);
       const txt = await upstream.text();
@@ -2370,6 +2523,63 @@ const server = http.createServer(async (req, res) => {
     } catch (err) {
       return sendHttpJson(res, 502, { ok: false, error: err?.message || 'AI proxy error' });
     }
+  }
+
+  // --- AI Key Auto-Detect & Model Discovery (VPN-free via EU-Frankfurt) ---
+  if (req.method === 'POST' && pathname === '/api/ai-detect') {
+    const ip = getClientIp(req) || 'unknown';
+    const now = Date.now();
+    const bucket = aiRateBuckets.get(ip);
+    if (!bucket || now > bucket.resetAt) aiRateBuckets.set(ip, { count: 1, resetAt: now + 60_000 });
+    else if (bucket.count >= 25) return sendHttpJson(res, 429, { ok: false, error: 'Rate limit exceeded' });
+    else bucket.count++;
+
+    const userId = String(req.headers['x-user-id'] || '').trim();
+    const ts = Number(req.headers['x-ts'] || 0);
+    const signature = String(req.headers['x-signature'] || '').trim();
+    const apiKey = String(req.headers['x-ai-api-key'] || '').trim();
+    if (!userId || !ts || !signature) return sendHttpJson(res, 401, { ok: false, error: 'Missing AI auth headers' });
+    if (!isAccessAllowed(userId)) return sendHttpJson(res, 403, { ok: false, error: 'Access denied' });
+    if (Math.abs(Date.now() - ts) > 5 * 60 * 1000) return sendHttpJson(res, 400, { ok: false, error: 'Timestamp expired' });
+    if (!verifyUserSignature(userId, `semcord-ai:${userId}:${ts}`, signature)) return sendHttpJson(res, 403, { ok: false, error: 'Invalid signature' });
+    if (!apiKey || apiKey.length < 10) return sendHttpJson(res, 400, { ok: false, error: 'Слишком короткий API-ключ' });
+
+    const candidates = guessProviderOrder(apiKey);
+    // Probe top 4 likely matches in parallel only if ambiguous, otherwise exact prefix first
+    const probeOne = async (prov) => {
+      try {
+        const headers = prov.id === 'anthropic'
+          ? { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' }
+          : { Authorization: `Bearer ${apiKey}` };
+        const resp = await fetchWithTimeout(prov.modelsUrl, { method: 'GET', headers }, 6500);
+        if (!resp.ok) return null;
+        const data = await resp.json().catch(() => ({}));
+        const rawList = Array.isArray(data?.data) ? data.data : Array.isArray(data?.models) ? data.models : [];
+        const picked = pickChatModels(prov, rawList);
+        return {
+          ok: true,
+          provider: prov.id,
+          label: prov.label,
+          model: picked.model,
+          models: picked.models,
+          supportsWhisper: prov.id === 'groq' || prov.id === 'gemini' || prov.id === 'openai',
+        };
+      } catch {
+        return null;
+      }
+    };
+
+    const firstHit = await probeOne(candidates[0]);
+    if (firstHit) return sendHttpJson(res, 200, firstHit);
+    for (let i = 1; i < candidates.length; i += 3) {
+      const batch = await Promise.all(candidates.slice(i, i + 3).map(probeOne));
+      const hit = batch.find(Boolean);
+      if (hit) return sendHttpJson(res, 200, hit);
+    }
+    return sendHttpJson(res, 400, {
+      ok: false,
+      error: 'Ключ не подошёл ни к одному из поддерживаемых провайдеров (Groq, Gemini, OpenRouter, OpenAI, DeepSeek, Claude, Cerebras, xAI, Mistral, Together). Проверьте ключ.',
+    });
   }
 
   // --- AI Voice Transcription (Groq Whisper / Gemini Audio) ---
@@ -2421,6 +2631,26 @@ const server = http.createServer(async (req, res) => {
         if (!resp.ok) return sendHttpJson(res, resp.status, { ok: false, error: data?.error?.message || `Gemini HTTP ${resp.status}` });
         const text = String(data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
         return sendHttpJson(res, 200, { ok: true, text });
+      }
+
+      if (provider === 'openai') {
+        const ext = audioMime.includes('ogg') ? 'ogg' : audioMime.includes('mp4') ? 'm4a' : 'webm';
+        const fd = new FormData();
+        fd.append('file', new Blob([audioBuf], { type: audioMime }), `voice.${ext}`);
+        fd.append('model', 'whisper-1');
+        fd.append('language', 'ru');
+        const resp = await fetchWithTimeout(
+          'https://api.openai.com/v1/audio/transcriptions',
+          { method: 'POST', headers: { Authorization: `Bearer ${apiKey}` }, body: fd },
+          30000
+        );
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) return sendHttpJson(res, resp.status, { ok: false, error: data?.error?.message || `OpenAI Whisper HTTP ${resp.status}` });
+        return sendHttpJson(res, 200, { ok: true, text: String(data?.text || '').trim() });
+      }
+
+      if (provider !== 'groq') {
+        return sendHttpJson(res, 400, { ok: false, error: 'Расшифровка ГС поддерживается только с ключами Groq, Gemini или OpenAI.' });
       }
 
       // Groq Whisper large-v3-turbo (ultra-fast free tier!)
