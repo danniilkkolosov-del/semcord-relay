@@ -1,8 +1,8 @@
 {
-    "version":  "1.1.5",
-    "build":  11,
-    "sha256":  "0b522e77907324e967d23ffff3e415ad6de48b391fc41ede034c3f8bcbb15e73",
-    "sizeBytes":  68195990,
-    "downloadUrl":  "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.1.5/SemCord-Setup-1.1.5.exe",
-    "changelog":  "Исправлен повторный вызов в ЛС, обрезка и английский язык в ИИ-стиле, мгновенное обновление аватарок, чёрный экран и 2-сторонняя демка (ICE buffer + Perfect Negotiation + autoplay), случайное отключение микрофона/звука (Ctrl+Shift+D) и вылеты из ГС. Добавлено P2P-управление экраном (AnyDesk) с переключателем в админ-панели."
+    "version":  "1.1.6",
+    "build":  12,
+    "sha256":  "e145ea389ccdd4736ef9fb26f2443f7eb0871ae4ec664de8658f4229f3f33386",
+    "sizeBytes":  68196258,
+    "downloadUrl":  "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.1.6/SemCord-Setup-1.1.6.exe",
+    "changelog":  "Критическое исправление демонстрации экрана и удалённого управления: убрана поломка SDP (b=AS до c=IN), убран сломанный preferVp8Codec, добавлена строгая очередь сигналов WebRTC, убран двойной negotiate() и скрыт собственный предпросмотр экрана по умолчанию (убирает эффект зеркала и шлейф курсора)."
 }
