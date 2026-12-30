@@ -1,8 +1,8 @@
 {
-    "version":  "1.1.1",
-    "build":  6,
-    "sha256":  "9f9ec58ace0f082faf4bd6e072ad5776696b616a0dc1831546d4cad2101105a5",
-    "sizeBytes":  68185476,
-    "downloadUrl":  "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.1.1/SemCord-Setup-1.1.1.exe",
-    "changelog":  "Безопасность, оптимизация без лагов, полный экран для демки и камеры, автодеплой"
+    "version":  "1.1.2",
+    "build":  7,
+    "sha256":  "c9e60713930707f74f2e21ed8b3b52383d9f1477549f32a0f046b8f474b4dc94",
+    "sizeBytes":  68186112,
+    "downloadUrl":  "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.1.2/SemCord-Setup-1.1.2.exe",
+    "changelog":  "Исправлен запуск установщика, прогресс-бар скачивания обновления (МБ и %), гарантированное сохранение аккаунта"
 }
