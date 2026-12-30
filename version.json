@@ -1,8 +1,8 @@
 {
-    "version":  "1.1.0",
-    "build":  5,
-    "sha256":  "b35e43afa24374028ea6aaed41db5fad255af9421861ae83a353559f98f94908",
-    "sizeBytes":  67956827,
-    "downloadUrl":  "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.1.0/SemCord-Portable-1.1.0.exe",
-    "changelog":  "Ultra AI (Anti-TV), Voice Changer, Sub-Admins + global/room mute, CS2 Game Audio mode, WebP/GIF Avatars, Screen Share P2P audio, Instant Cached Admin + Exact Limit Forecast, Pack A Studio SFX, AI Chat (/roast, /poll, /style, /ai, Whisper)"
+    "version":  "1.1.1",
+    "build":  6,
+    "sha256":  "341a04bb56a2e98c35c2e93c10ff4c7025f0e3844b56df4431ea8a11990f39e5",
+    "sizeBytes":  67957821,
+    "downloadUrl":  "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.1.1/SemCord-Portable-1.1.1.exe",
+    "changelog":  "Безопасность, оптимизация без лагов, полный экран для демки и камеры, автодеплой"
 }

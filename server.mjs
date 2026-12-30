@@ -8,7 +8,8 @@ import { WebSocketServer } from 'ws';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 7860);
 const REGION = process.env.SEMCORD_REGION || 'EU-Frankfurt';
-const SERVER_VERSION = '1.1.0';
+const SERVER_VERSION = '1.1.1';
+const SERVER_BUILD = 6;
 const STORE_PATH = process.env.SEMCORD_STORE_PATH || path.join(__dirname, 'data', 'semcord_store.json');
 const MEDIA_DIR = process.env.SEMCORD_MEDIA_DIR || path.join(path.dirname(STORE_PATH), 'media');
 const AVATAR_DIR = process.env.SEMCORD_AVATAR_DIR || path.join(path.dirname(STORE_PATH), 'avatars');
@@ -117,6 +118,10 @@ const voiceRooms = new Map();       // roomId -> { roomId, serverId, channelId, 
 const ipWsCounts = new Map();
 const aiRateBuckets = new Map();
 const lookupRateBuckets = new Map();
+const avatarRateBuckets = new Map();
+const profileRateBuckets = new Map();
+const USER_ID_RE = /^[a-f0-9]{16}$/;
+const ALLOWED_AUDIO_MIMES = new Set(['audio/webm', 'audio/ogg', 'audio/mp4', 'audio/mpeg', 'audio/wav', 'audio/flac', 'audio/x-m4a']);
 const SHA256_RE = /^[a-f0-9]{64}$/;
 const PENDING_FRIEND_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const PENDING_SERVER_TTL_MS = 14 * 24 * 60 * 60 * 1000;
@@ -443,6 +448,8 @@ function sendHttpJson(res, status, obj) {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+    'X-Frame-Options': 'DENY',
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, X-User-Id, X-Ts, X-Signature, X-Admin-Token, X-AI-Api-Key, X-AI-Provider, X-Audio-Mime, X-Media-Id, X-Server-Id, X-To-Peer, X-Dm-Voice',
@@ -794,13 +801,29 @@ function applySnapshot(snap) {
     loadMap(pendingDevices, snap.admin.pendingDevices);
     loadMap(adminSessions, snap.admin.adminSessions);
     loadMap(usage, snap.admin.usage);
-    if (snap.admin.serverTraffic) Object.assign(serverTraffic, snap.admin.serverTraffic);
+    if (snap.admin.serverTraffic && typeof snap.admin.serverTraffic === 'object') {
+      const st = snap.admin.serverTraffic;
+      if (typeof st.mo === 'string') serverTraffic.mo = st.mo.slice(0, 10);
+      if (typeof st.dy === 'string') serverTraffic.dy = st.dy.slice(0, 12);
+      if (Number.isFinite(Number(st.outBytes))) serverTraffic.outBytes = Math.max(0, Number(st.outBytes));
+      if (Number.isFinite(Number(st.inBytes))) serverTraffic.inBytes = Math.max(0, Number(st.inBytes));
+      if (Number.isFinite(Number(st.dayOut))) serverTraffic.dayOut = Math.max(0, Number(st.dayOut));
+      if (Number.isFinite(Number(st.monthActiveSec))) serverTraffic.monthActiveSec = Math.max(0, Number(st.monthActiveSec));
+    }
     if (snap.admin.firestoreStats && snap.admin.firestoreStats.dy === curDay) {
       firestoreStats.dy = curDay;
       firestoreStats.reads = Math.max(firestoreStats.reads, Number(snap.admin.firestoreStats.reads || 0));
       firestoreStats.writes = Math.max(firestoreStats.writes, Number(snap.admin.firestoreStats.writes || 0));
     }
-    if (snap.admin.pingSchedule) Object.assign(pingSchedule, snap.admin.pingSchedule);
+    if (snap.admin.pingSchedule && typeof snap.admin.pingSchedule === 'object') {
+      const ps = snap.admin.pingSchedule;
+      if (ps.enabled !== undefined) pingSchedule.enabled = Boolean(ps.enabled);
+      if (ps.startHour !== undefined) pingSchedule.startHour = clampHour(ps.startHour, pingSchedule.startHour);
+      if (ps.endHour !== undefined) pingSchedule.endHour = clampHour(ps.endHour, pingSchedule.endHour);
+      if (ps.tzOffsetHours !== undefined) {
+        pingSchedule.tzOffsetHours = Math.max(-12, Math.min(14, Math.floor(Number(ps.tzOffsetHours))));
+      }
+    }
   }
 }
 
@@ -958,16 +981,26 @@ function serializeVoiceRoom(room) {
 function broadcastToServer(serverId, payload, excludeUserId = null) {
   const srv = servers.get(serverId);
   if (!srv) return;
+  const str = JSON.stringify(payload);
+  const len = Buffer.byteLength(str, 'utf8');
   for (const m of srv.members) {
     if (m.userId === excludeUserId) continue;
     const live = clients.get(m.userId);
-    if (live && live.ws.readyState === 1) sendJson(live.ws, payload);
+    if (live && live.ws.readyState === 1) {
+      live.ws.send(str);
+      addServerOut(len);
+    }
   }
 }
 
 function broadcastGlobal(payload) {
+  const str = JSON.stringify(payload);
+  const len = Buffer.byteLength(str, 'utf8');
   for (const live of clients.values()) {
-    if (live && live.ws.readyState === 1) sendJson(live.ws, payload);
+    if (live && live.ws.readyState === 1) {
+      live.ws.send(str);
+      addServerOut(len);
+    }
   }
 }
 
@@ -1232,6 +1265,8 @@ function broadcastPresence(userId) {
     avatarHash,
     lastSeenAt: Date.now(),
   };
+  const str = JSON.stringify(payload);
+  const len = Buffer.byteLength(str, 'utf8');
   const notified = new Set([userId]);
   for (const srv of servers.values()) {
     if (!srv.members.some((m) => m.userId === userId)) continue;
@@ -1239,7 +1274,10 @@ function broadcastPresence(userId) {
       if (notified.has(m.userId)) continue;
       notified.add(m.userId);
       const target = clients.get(m.userId);
-      if (target && target.ws.readyState === 1) sendJson(target.ws, payload);
+      if (target && target.ws.readyState === 1) {
+        target.ws.send(str);
+        addServerOut(len);
+      }
     }
   }
   for (const f of friendships.values()) {
@@ -1248,7 +1286,10 @@ function broadcastPresence(userId) {
     if (notified.has(peerId)) continue;
     notified.add(peerId);
     const target = clients.get(peerId);
-    if (target && target.ws.readyState === 1) sendJson(target.ws, payload);
+    if (target && target.ws.readyState === 1) {
+      target.ws.send(str);
+      addServerOut(len);
+    }
   }
 }
 
@@ -1438,7 +1479,7 @@ function getAdminSession(req) {
   const key = hashAdminToken(tok);
   const s = adminSessions.get(key);
   if (!s) return null;
-  if (Date.now() > s.expiresAt) {
+  if (Date.now() > s.expiresAt || bannedUsers.has(s.userId) || deletedUsers.has(s.userId)) {
     adminSessions.delete(key);
     scheduleSave();
     return null;
@@ -1607,6 +1648,10 @@ function banUser(userId) {
   bannedUsers.set(userId, { displayName: prof?.displayName || 'Устройство', at: Date.now() });
   approvedUsers.delete(userId);
   pendingDevices.delete(userId);
+  subAdmins.delete(userId);
+  for (const [tokKey, sess] of Array.from(adminSessions.entries())) {
+    if (sess.userId === userId) adminSessions.delete(tokKey);
+  }
   kickUserFromVoiceAndCalls(userId, 'banned');
   const live = clients.get(userId);
   if (live) {
@@ -1659,7 +1704,7 @@ const server = http.createServer(async (req, res) => {
     }
     return sendHttpJson(res, 200, {
       version: SERVER_VERSION,
-      build: 5,
+      build: SERVER_BUILD,
       downloadUrl: '',
       sha256: '',
       changelog: '',
@@ -1668,6 +1713,12 @@ const server = http.createServer(async (req, res) => {
 
   const profileMatch = pathname.match(/^\/api\/profile\/([a-f0-9]{16})$/);
   if (req.method === 'GET' && profileMatch) {
+    const ip = getClientIp(req) || 'unknown';
+    const nowP = Date.now();
+    const pb = profileRateBuckets.get(ip);
+    if (!pb || nowP > pb.resetAt) profileRateBuckets.set(ip, { count: 1, resetAt: nowP + 60_000 });
+    else if (pb.count >= 60) return sendHttpJson(res, 429, { ok: false, error: 'Too many requests' });
+    else pb.count++;
     const uid = profileMatch[1];
     const prof = profiles.get(uid);
     if (!prof) return sendHttpJson(res, 404, { ok: false, error: 'User not found' });
@@ -1694,9 +1745,14 @@ const server = http.createServer(async (req, res) => {
       const userId = String(req.headers['x-user-id'] || '').trim();
       const ts = Number(req.headers['x-ts'] || 0);
       const signature = String(req.headers['x-signature'] || '').trim();
-      if (!userId || !ts || !signature) return sendHttpJson(res, 400, { ok: false, error: 'Missing avatar headers' });
+      if (!USER_ID_RE.test(userId) || !ts || !signature) return sendHttpJson(res, 400, { ok: false, error: 'Missing avatar headers' });
       if (!isAccessAllowed(userId)) return sendHttpJson(res, 403, { ok: false, error: 'Access denied' });
-      if (Math.abs(Date.now() - ts) > 5 * 60 * 1000) return sendHttpJson(res, 400, { ok: false, error: 'Timestamp expired' });
+      const nowAv = Date.now();
+      const ab = avatarRateBuckets.get(userId);
+      if (!ab || nowAv > ab.resetAt) avatarRateBuckets.set(userId, { count: 1, resetAt: nowAv + 60_000 });
+      else if (ab.count >= 15) return sendHttpJson(res, 429, { ok: false, error: 'Too many avatar updates' });
+      else ab.count++;
+      if (Math.abs(nowAv - ts) > 5 * 60 * 1000) return sendHttpJson(res, 400, { ok: false, error: 'Timestamp expired' });
       const buf = await readRawBody(req, AVATAR_GIF_MAX_BYTES);
       if (!buf.length) return sendHttpJson(res, 400, { ok: false, error: 'Empty avatar' });
       if (!verifyUserSignature(userId, `semcord-avatar-up:${userId}:${ts}:${buf.length}`, signature)) {
@@ -1737,9 +1793,14 @@ const server = http.createServer(async (req, res) => {
       const userId = String(req.headers['x-user-id'] || '').trim();
       const ts = Number(req.headers['x-ts'] || 0);
       const signature = String(req.headers['x-signature'] || '').trim();
-      if (!userId || !ts || !signature) return sendHttpJson(res, 400, { ok: false, error: 'Missing avatar headers' });
+      if (!USER_ID_RE.test(userId) || !ts || !signature) return sendHttpJson(res, 400, { ok: false, error: 'Missing avatar headers' });
       if (!isAccessAllowed(userId)) return sendHttpJson(res, 403, { ok: false, error: 'Access denied' });
-      if (Math.abs(Date.now() - ts) > 5 * 60 * 1000) return sendHttpJson(res, 400, { ok: false, error: 'Timestamp expired' });
+      const nowAv = Date.now();
+      const ab = avatarRateBuckets.get(userId);
+      if (!ab || nowAv > ab.resetAt) avatarRateBuckets.set(userId, { count: 1, resetAt: nowAv + 60_000 });
+      else if (ab.count >= 15) return sendHttpJson(res, 429, { ok: false, error: 'Too many avatar updates' });
+      else ab.count++;
+      if (Math.abs(nowAv - ts) > 5 * 60 * 1000) return sendHttpJson(res, 400, { ok: false, error: 'Timestamp expired' });
       if (!verifyUserSignature(userId, `semcord-avatar-del:${userId}:${ts}`, signature)) {
         return sendHttpJson(res, 403, { ok: false, error: 'Invalid avatar signature' });
       }
@@ -1770,13 +1831,26 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       const reqV = String(reqUrl.searchParams.get('v') || '');
+      const etag = `"${loaded.hash}"`;
       const cacheControl = reqV && reqV === loaded.hash ? 'public, max-age=31536000, immutable' : 'no-cache';
+      if (String(req.headers['if-none-match'] || '').trim() === etag) {
+        res.writeHead(304, {
+          ETag: etag,
+          'Cache-Control': cacheControl,
+          'X-Content-Type-Options': 'nosniff',
+          'Access-Control-Allow-Origin': '*',
+        });
+        res.end();
+        return;
+      }
       addServerOut(loaded.buf.length);
       res.writeHead(200, {
         'Content-Type': loaded.mime,
         'Content-Length': String(loaded.buf.length),
+        ETag: etag,
         'Cache-Control': cacheControl,
         'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "default-src 'none'; sandbox",
         'Access-Control-Allow-Origin': '*',
       });
       res.end(loaded.buf);
@@ -1827,6 +1901,8 @@ const server = http.createServer(async (req, res) => {
           return sendHttpJson(res, 403, { ok: false, error: 'Recipient not allowed' });
         }
         pending = [toPeer];
+      } else {
+        return sendHttpJson(res, 400, { ok: false, error: 'Missing media target (serverId or toPeer)' });
       }
 
       makeRoomForMedia(buf.length);
@@ -1878,14 +1954,14 @@ const server = http.createServer(async (req, res) => {
       if (!userId || !ts || !signature) return sendHttpJson(res, 400, { ok: false, error: 'Missing auth headers' });
       if (!isAccessAllowed(userId)) return sendHttpJson(res, 403, { ok: false, error: 'Access denied' });
       if (Math.abs(Date.now() - ts) > 5 * 60 * 1000) return sendHttpJson(res, 400, { ok: false, error: 'Timestamp expired' });
+      if (!verifyUserSignature(userId, `semcord-media-get:${userId}:${mediaId}:${ts}`, signature)) {
+        return sendHttpJson(res, 403, { ok: false, error: 'Invalid signature' });
+      }
       const entry = mediaIndex.get(mediaId);
       if (!entry) return sendHttpJson(res, 404, { ok: false, error: 'Media not found or expired' });
       const isSrvMember = entry.serverId && servers.get(entry.serverId)?.members.some((m) => m.userId === userId);
       if (entry.owner !== userId && !entry.pending.includes(userId) && !isSrvMember) {
         return sendHttpJson(res, 403, { ok: false, error: 'Forbidden' });
-      }
-      if (!verifyUserSignature(userId, `semcord-media-get:${userId}:${mediaId}:${ts}`, signature)) {
-        return sendHttpJson(res, 403, { ok: false, error: 'Invalid signature' });
       }
       const buf = await loadMediaBlob(mediaId);
       if (!buf) return sendHttpJson(res, 404, { ok: false, error: 'Blob missing' });
@@ -1894,6 +1970,10 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, {
         'Content-Type': 'application/octet-stream',
         'Content-Length': String(buf.length),
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'private, no-store',
+        'Content-Disposition': 'attachment',
+        'Content-Security-Policy': "default-src 'none'; sandbox",
         'Access-Control-Allow-Origin': '*',
       });
       res.end(buf);
@@ -1945,7 +2025,9 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'POST' && pathname === '/api/admin/sub-login') {
+    const ip = getClientIp(req);
     try {
+      if (isAdminLocked(ip)) return sendHttpJson(res, 429, { ok: false, error: 'Слишком много попыток. Подождите 15 минут.' });
       const body = await readJsonBody(req, 8 * 1024);
       const userId = String(body.userId || '').trim();
       const ts = Number(body.ts || 0);
@@ -1953,13 +2035,16 @@ const server = http.createServer(async (req, res) => {
       if (!userId || !ts || !signature) return sendHttpJson(res, 400, { ok: false, error: 'Missing fields' });
       if (!isAccessAllowed(userId)) return sendHttpJson(res, 403, { ok: false, error: 'Доступ запрещён' });
       if (Math.abs(Date.now() - ts) > 5 * 60 * 1000) return sendHttpJson(res, 400, { ok: false, error: 'Время запроса истекло' });
-      if (!subAdmins.has(userId) && userId !== adminUserId) {
+      if (!subAdmins.has(userId)) {
+        registerAdminFail(ip);
         return sendHttpJson(res, 403, { ok: false, error: 'Нет прав младшего админа' });
       }
       if (!verifyUserSignature(userId, `semcord-subadmin:${userId}:${ts}`, signature)) {
+        registerAdminFail(ip);
         return sendHttpJson(res, 403, { ok: false, error: 'Неверная подпись' });
       }
-      const role = userId === adminUserId ? 'owner' : 'subadmin';
+      adminFails.delete(ip);
+      const role = 'subadmin';
       const token = crypto.randomBytes(24).toString('hex');
       adminSessions.set(hashAdminToken(token), { userId, role, expiresAt: Date.now() + ADMIN_SESSION_MS, pwdFp: '' });
       saveLocalStore();
@@ -2188,8 +2273,18 @@ const server = http.createServer(async (req, res) => {
         const build = Math.max(1, Math.floor(Number(body.build || 1)));
         const downloadUrl = String(body.downloadUrl || '').trim().slice(0, 500);
         const sha256 = String(body.sha256 || '').trim().toLowerCase().slice(0, 64);
-        if (!ver || (downloadUrl && !downloadUrl.startsWith('https://'))) {
+        if (!ver) {
           return sendHttpJson(res, 400, { ok: false, error: 'Укажите версию и HTTPS-ссылку на .exe' });
+        }
+        if (downloadUrl) {
+          try {
+            const parsedUpd = new URL(downloadUrl);
+            if (parsedUpd.protocol !== 'https:' || parsedUpd.username || parsedUpd.password) {
+              return sendHttpJson(res, 400, { ok: false, error: 'Укажите корректную HTTPS-ссылку на .exe' });
+            }
+          } catch {
+            return sendHttpJson(res, 400, { ok: false, error: 'Укажите корректную HTTPS-ссылку на .exe' });
+          }
         }
         if (downloadUrl && !SHA256_RE.test(sha256)) {
           return sendHttpJson(res, 400, { ok: false, error: 'Укажите корректную SHA-256 сумму (64 hex-символа)' });
@@ -2229,23 +2324,33 @@ const server = http.createServer(async (req, res) => {
     const ts = Number(req.headers['x-ts'] || 0);
     const signature = String(req.headers['x-signature'] || '').trim();
     if (!userId || !ts || !signature) return sendHttpJson(res, 401, { ok: false, error: 'Missing AI auth headers' });
+    if (!isAccessAllowed(userId)) return sendHttpJson(res, 403, { ok: false, error: 'Access denied' });
+    if (Math.abs(Date.now() - ts) > 5 * 60 * 1000) return sendHttpJson(res, 400, { ok: false, error: 'Timestamp expired' });
     if (!verifyUserSignature(userId, `semcord-ai:${userId}:${ts}`, signature)) return sendHttpJson(res, 403, { ok: false, error: 'Invalid signature' });
     try {
       const body = await readJsonBody(req, 64 * 1024);
       const targetUrl = new URL(String(body.providerUrl || ''));
-      if (targetUrl.protocol !== 'https:' || !ALLOWED_AI_HOSTS.has(targetUrl.hostname)) {
-        return sendHttpJson(res, 403, { ok: false, error: `Host not allowed: ${targetUrl.hostname}` });
+      if (
+        targetUrl.protocol !== 'https:' ||
+        !ALLOWED_AI_HOSTS.has(targetUrl.hostname) ||
+        targetUrl.username ||
+        targetUrl.password ||
+        (targetUrl.port && targetUrl.port !== '443') ||
+        !/^\/(v1|v1beta|openai|api)\//i.test(targetUrl.pathname)
+      ) {
+        return sendHttpJson(res, 403, { ok: false, error: `Host or path not allowed: ${targetUrl.hostname}` });
       }
       const apiKey = String(req.headers['x-ai-api-key'] || '').trim() || (targetUrl.hostname === 'api.groq.com' ? SERVER_AI_API_KEY : '');
       if (!apiKey) return sendHttpJson(res, 400, { ok: false, error: 'Missing API key' });
+      const rawTemp = typeof body.temperature === 'number' && Number.isFinite(body.temperature) ? body.temperature : 0.7;
       const upstream = await fetchWithTimeout(targetUrl.toString(), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
         body: JSON.stringify({
-          model: body.model,
+          model: String(body.model || '').slice(0, 80),
           messages: Array.isArray(body.messages) ? body.messages.slice(0, 12) : [],
           max_tokens: Math.min(Math.max(Number(body.max_tokens || 600), 64), 1200),
-          temperature: typeof body.temperature === 'number' ? body.temperature : 0.7,
+          temperature: Math.max(0, Math.min(2, rawTemp)),
         }),
       }, 25000);
       const txt = await upstream.text();
@@ -2274,10 +2379,12 @@ const server = http.createServer(async (req, res) => {
     const ts = Number(req.headers['x-ts'] || 0);
     const signature = String(req.headers['x-signature'] || '').trim();
     const provider = String(req.headers['x-ai-provider'] || 'groq').trim().toLowerCase();
-    const audioMime = String(req.headers['x-audio-mime'] || 'audio/webm').split(';')[0].trim() || 'audio/webm';
+    const rawMime = String(req.headers['x-audio-mime'] || 'audio/webm').split(';')[0].trim().toLowerCase();
+    const audioMime = ALLOWED_AUDIO_MIMES.has(rawMime) ? rawMime : 'audio/webm';
     const apiKey = String(req.headers['x-ai-api-key'] || '').trim() || (provider === 'groq' ? SERVER_AI_API_KEY : '');
     if (!userId || !ts || !signature) return sendHttpJson(res, 401, { ok: false, error: 'Missing AI auth headers' });
     if (!isAccessAllowed(userId)) return sendHttpJson(res, 403, { ok: false, error: 'Access denied' });
+    if (Math.abs(Date.now() - ts) > 5 * 60 * 1000) return sendHttpJson(res, 400, { ok: false, error: 'Timestamp expired' });
     if (!verifyUserSignature(userId, `semcord-ai:${userId}:${ts}`, signature)) return sendHttpJson(res, 403, { ok: false, error: 'Invalid signature' });
     if (!apiKey) return sendHttpJson(res, 400, { ok: false, error: 'Укажите API-ключ Groq или Gemini в Настройки → ИИ-ассистент' });
 
@@ -2495,15 +2602,17 @@ wss.on('connection', (ws, req) => {
         return;
       }
       if (closedMode && userId !== adminUserId && !approvedUsers.has(userId)) {
-        pendingDevices.set(userId, {
-          userId,
-          displayName: String(displayName || 'Пользователь').slice(0, 40),
-          appVersion: String(msg.appVersion || '').slice(0, 24),
-          osVersion: String(msg.osVersion || '').slice(0, 32),
-          lastIp: clientIp,
-          at: Date.now(),
-        });
-        scheduleSave();
+        if (pendingDevices.size < 200 || pendingDevices.has(userId)) {
+          pendingDevices.set(userId, {
+            userId,
+            displayName: String(displayName || 'Пользователь').slice(0, 40),
+            appVersion: String(msg.appVersion || '').slice(0, 24),
+            osVersion: String(msg.osVersion || '').slice(0, 32),
+            lastIp: clientIp,
+            at: Date.now(),
+          });
+          scheduleSave();
+        }
         sendJson(ws, { type: 'auth_error', code: 'PENDING_APPROVAL', error: 'Ожидание одобрения администратора' });
         ws.close(4011, 'Pending approval');
         return;
@@ -2697,6 +2806,7 @@ wss.on('connection', (ws, req) => {
               tag: prof.tag || computeUserTag(uid),
               displayName: prof.displayName,
               avatarColor: prof.avatarColor || '#5865F2',
+              avatarHash: prof.avatarHash || '',
               x25519PubB64: prof.x25519Pub,
               ed25519PubB64: prof.ed25519Pub,
               status: getPublicUserStatus(uid),
@@ -2739,6 +2849,7 @@ wss.on('connection', (ws, req) => {
             fromName: me.displayName,
             fromTag: me.tag,
             fromAvatarColor: me.avatarColor,
+            fromAvatarHash: me.avatarHash || '',
             fromX25519Pub: me.x25519Pub,
             fromEd25519Pub: me.ed25519Pub,
             friend: serializePeerAsFriend(authedUserId, now),
@@ -2757,6 +2868,7 @@ wss.on('connection', (ws, req) => {
             toName: targetLive?.displayName || targetProf.displayName || 'Пользователь',
             toTag: targetProf.tag || computeUserTag(to),
             toAvatarColor: targetLive?.avatarColor || targetProf.avatarColor || '#5865F2',
+            toAvatarHash: targetLive?.avatarHash ?? targetProf.avatarHash ?? '',
             ts: existingOut.ts,
           });
           break;
@@ -2776,6 +2888,7 @@ wss.on('connection', (ws, req) => {
           fromName: me.displayName,
           fromTag: me.tag,
           fromAvatarColor: me.avatarColor,
+          fromAvatarHash: me.avatarHash || '',
           fromX25519Pub: me.x25519Pub,
           fromEd25519Pub: me.ed25519Pub,
           ts: now,
@@ -2788,6 +2901,7 @@ wss.on('connection', (ws, req) => {
           toName: targetLive?.displayName || targetProf.displayName || 'Пользователь',
           toTag: targetProf.tag || computeUserTag(to),
           toAvatarColor: targetLive?.avatarColor || targetProf.avatarColor || '#5865F2',
+          toAvatarHash: targetLive?.avatarHash ?? targetProf.avatarHash ?? '',
           ts: now,
         });
         break;
@@ -2828,6 +2942,7 @@ wss.on('connection', (ws, req) => {
           fromName: me.displayName,
           fromTag: me.tag,
           fromAvatarColor: me.avatarColor,
+          fromAvatarHash: me.avatarHash || '',
           fromX25519Pub: me.x25519Pub,
           fromEd25519Pub: me.ed25519Pub,
           friend: accepted ? serializePeerAsFriend(authedUserId, now) : undefined,
@@ -2990,6 +3105,12 @@ wss.on('connection', (ws, req) => {
       case 'server_create': {
         if (!me) break;
         if (servers.size >= MAX_SERVERS_TOTAL) { sendJson(ws, { type: 'error', code: 'SERVER_LIMIT' }); break; }
+        let ownedCount = 0;
+        for (const s of servers.values()) if (s.ownerId === authedUserId) ownedCount++;
+        if (ownedCount >= 20) {
+          sendJson(ws, { type: 'error', code: 'USER_SERVER_LIMIT', error: 'Достигнут лимит серверов (20)' });
+          break;
+        }
         const name = String(msg.name || 'Новый сервер').trim().slice(0, 50) || 'Новый сервер';
         const iconColor = String(msg.iconColor || '#5865F2').slice(0, 16);
         const serverId = `srv_${randomHex(6)}`;
@@ -3050,8 +3171,7 @@ wss.on('connection', (ws, req) => {
           servers.delete(srv.serverId);
         } else {
           if (srv.ownerId === authedUserId) {
-            srv.ownerId = srv.members[0].userId;
-            srv.members[0].role = 'owner';
+            promoteServerOwner(srv);
           }
           srv.updatedAt = Date.now();
           broadcastToServer(srv.serverId, { type: 'server_updated', server: serializeServer(srv) });
@@ -3064,6 +3184,12 @@ wss.on('connection', (ws, req) => {
       case 'server_invite_create': {
         const srv = servers.get(String(msg.serverId || ''));
         if (!srv || !srv.members.some((m) => m.userId === authedUserId)) break;
+        let activeSrvInv = 0;
+        for (const x of serverInvites.values()) if (x.serverId === srv.serverId) activeSrvInv++;
+        if (activeSrvInv >= 50) {
+          sendJson(ws, { type: 'error', code: 'INVITE_LIMIT', error: 'Слишком много активных приглашений на сервере (50)' });
+          break;
+        }
         const codeId = randomHex(4); // 8 hex chars; server NEVER sees serverKeyB64!
         const ttlHours = Math.max(0, Math.min(720, Number(msg.ttlHours ?? 168)));
         const maxUses = Math.max(0, Math.min(1000, Number(msg.maxUses ?? 0)));
@@ -3147,6 +3273,13 @@ wss.on('connection', (ws, req) => {
           sendJson(ws, { type: 'error', code: 'SERVER_FULL', error: 'На сервере достигнут лимит участников' });
           break;
         }
+        if (!checkInviteRate(authedUserId)) {
+          sendJson(ws, { type: 'error', code: 'RATE_LIMIT', error: 'Слишком много приглашений. Попробуйте позже.' });
+          break;
+        }
+        const wrappedKeyCt = String(msg.wrappedKeyCt || '');
+        const wrappedKeyNonce = String(msg.wrappedKeyNonce || '');
+        if (wrappedKeyCt.length > 256 || wrappedKeyNonce.length > 64) break;
         // Replace any previous pending invite for the same server+target
         for (const [iid, old] of Array.from(pendingServerInvites.entries())) {
           if (old.serverId === srv.serverId && old.to === to) pendingServerInvites.delete(iid);
@@ -3159,8 +3292,8 @@ wss.on('connection', (ws, req) => {
           from: authedUserId,
           fromName: me.displayName || 'Участник',
           to,
-          wrappedKeyCt: String(msg.wrappedKeyCt || ''),
-          wrappedKeyNonce: String(msg.wrappedKeyNonce || ''),
+          wrappedKeyCt,
+          wrappedKeyNonce,
           ts: Date.now(),
         };
         pendingServerInvites.set(inv.inviteId, inv);
@@ -3242,7 +3375,12 @@ wss.on('connection', (ws, req) => {
       case 'server_member_ban': {
         const srv = servers.get(String(msg.serverId || ''));
         const targetId = String(msg.userId || '');
-        if (!srv || targetId === srv.ownerId || !canModerate(getMemberRole(srv, authedUserId))) break;
+        if (!srv || !targetId || targetId === srv.ownerId || targetId === authedUserId) break;
+        const actorRole = getMemberRole(srv, authedUserId);
+        const targetRole = getMemberRole(srv, targetId);
+        if (!canModerate(actorRole)) break;
+        const roleRank = { owner: 3, admin: 2, moderator: 1, member: 0 };
+        if ((roleRank[actorRole] || 0) <= (roleRank[targetRole] || 0)) break;
         for (const ch of srv.channels) {
           if (ch.voiceRoomId) removeUserFromVoiceRoom(ch.voiceRoomId, targetId);
         }
@@ -3314,7 +3452,8 @@ wss.on('connection', (ws, req) => {
         const channelId = String(msg.channelId || '');
         const srv = servers.get(serverId);
         if (!srv || !srv.members.some((m) => m.userId === authedUserId)) break;
-        if (!msg.msgId || !msg.ciphertext || !msg.nonce) break;
+        if (!srv.channels.some((c) => c.channelId === channelId)) break;
+        if (!msg.msgId || String(msg.msgId).length > 64 || !msg.ciphertext || !msg.nonce) break;
         const ct = String(msg.ciphertext);
         const nonce = String(msg.nonce);
         if (ct.length > MAX_CIPHERTEXT_LEN || nonce.length > 128) break;
@@ -3347,12 +3486,11 @@ wss.on('connection', (ws, req) => {
         const ct = String(msg.ciphertext || '');
         const nonce = String(msg.nonce || '');
         const ts = Number(msg.ts || Date.now());
-        if (!msg.msgId || !ct || !nonce || ct.length > MAX_CIPHERTEXT_LEN) break;
+        if (!msg.msgId || !ct || !nonce || ct.length > MAX_CIPHERTEXT_LEN || nonce.length > 128) break;
         const list = channelHistory.get(`${serverId}:${channelId}`);
-        if (list) {
-          const hit = list.find((m) => m.msgId === msg.msgId && m.from === authedUserId);
-          if (hit) { hit.editCiphertext = ct; hit.editNonce = nonce; hit.editedAt = ts; scheduleSave(); }
-        }
+        const hit = list?.find((m) => m.msgId === msg.msgId);
+        if (hit && hit.from !== authedUserId) break;
+        if (hit) { hit.editCiphertext = ct; hit.editNonce = nonce; hit.editedAt = ts; scheduleSave(); }
         broadcastToServer(serverId, { type: 'channel_msg_edit', serverId, channelId, from: authedUserId, msgId: String(msg.msgId), ciphertext: ct, nonce, ts });
         break;
       }
@@ -3370,7 +3508,7 @@ wss.on('connection', (ws, req) => {
           const idx = list.indexOf(target);
           if (idx >= 0) { list.splice(idx, 1); scheduleSave(); }
         }
-        broadcastToServer(serverId, { type: 'channel_msg_delete', serverId, channelId, msgId: String(msg.msgId), from: authedUserId });
+        broadcastToServer(serverId, { type: 'channel_msg_delete', serverId, channelId, msgId: String(msg.msgId), from: authedUserId, byMod: canModerate(role) });
         break;
       }
 
@@ -3532,6 +3670,7 @@ wss.on('connection', (ws, req) => {
           from: authedUserId,
           fromName: me.displayName,
           fromAvatarColor: me.avatarColor,
+          fromAvatarHash: me.avatarHash || '',
           ephemeralPub: String(msg.ephemeralPub || ''),
           ephemeralSig: String(msg.ephemeralSig || ''),
           ts: Date.now(),
@@ -3666,6 +3805,12 @@ setInterval(() => {
   }
   for (const [uid, b] of lookupRateBuckets.entries()) {
     if (now > b.resetAt) lookupRateBuckets.delete(uid);
+  }
+  for (const [uid, b] of avatarRateBuckets.entries()) {
+    if (now > b.resetAt) avatarRateBuckets.delete(uid);
+  }
+  for (const [ip, b] of profileRateBuckets.entries()) {
+    if (now > b.resetAt) profileRateBuckets.delete(ip);
   }
   for (const [ip, f] of adminFails.entries()) {
     if (now > f.until) adminFails.delete(ip);
