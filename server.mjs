@@ -8,9 +8,10 @@ import { WebSocketServer } from 'ws';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 7860);
 const REGION = process.env.SEMCORD_REGION || 'EU-Frankfurt';
-const SERVER_VERSION = '1.0.0';
+const SERVER_VERSION = '1.1.0';
 const STORE_PATH = process.env.SEMCORD_STORE_PATH || path.join(__dirname, 'data', 'semcord_store.json');
 const MEDIA_DIR = process.env.SEMCORD_MEDIA_DIR || path.join(path.dirname(STORE_PATH), 'media');
+const AVATAR_DIR = process.env.SEMCORD_AVATAR_DIR || path.join(path.dirname(STORE_PATH), 'avatars');
 const PUBLIC_WEB_DIR = process.env.PUBLIC_WEB_DIR || (fs.existsSync(path.join(__dirname, 'public', 'index.html')) ? path.join(__dirname, 'public') : '');
 
 const DM_VOICE_MAGIC = 0xa1;
@@ -36,6 +37,26 @@ const MEDIA_TOTAL_CAP_BYTES = 150 * 1024 * 1024;
 const MEDIA_CACHE_MAX_BYTES = 12 * 1024 * 1024;
 const MEDIA_USER_DAILY_BYTES = 50 * 1024 * 1024;
 const MEDIA_ID_RE = /^[a-f0-9]{16,32}$/;
+const AVATAR_STATIC_MAX_BYTES = 32 * 1024;
+const AVATAR_GIF_MAX_BYTES = 240 * 1024;
+const AVATAR_TOTAL_CAP_BYTES = 25 * 1024 * 1024;
+const AVATAR_CACHE_MAX_BYTES = 8 * 1024 * 1024;
+const FIRESTORE_DOC_LIMIT_BYTES = 750 * 1024;
+const FIRESTORE_DAILY_READ_LIMIT = 50_000;
+const FIRESTORE_DAILY_WRITE_LIMIT = 20_000;
+const RENDER_MONTHLY_HOURS_LIMIT = 750;
+const RENDER_MEMORY_LIMIT_BYTES = 512 * 1024 * 1024;
+const SUBADMIN_ACTIONS = new Set([
+  'ban',
+  'unban',
+  'kick_voice',
+  'kick_chats',
+  'admin_server_kick',
+  'mute_global',
+  'unmute_global',
+  'mute_room',
+  'unmute_room',
+]);
 
 const ADMIN_PASSWORD_HASH = String(process.env.ADMIN_PASSWORD_HASH || '').trim();
 const PASSWORD_PRESENT = Boolean(ADMIN_PASSWORD_HASH);
@@ -105,14 +126,21 @@ const mediaCache = new Map();       // mediaId -> Buffer (LRU)
 const mediaQuota = new Map();       // userId -> { dayStart, dayBytes }
 let mediaCacheBytes = 0;
 
+const avatarIndex = new Map();      // userId -> { hash, mime, size, updatedAt }
+const avatarCache = new Map();      // userId -> Buffer (LRU)
+let avatarCacheBytes = 0;
+
 const bannedUsers = new Map();      // userId -> { displayName, at }
 const deletedUsers = new Map();     // userId -> { displayName, at }
+const subAdmins = new Map();        // userId -> { grantedBy, at }
+const globalMutedUsers = new Map(); // userId -> { by, at }
 const approvedUsers = new Set();
 const pendingDevices = new Map();
-const adminSessions = new Map();    // hash -> { userId, expiresAt, pwdFp }
+const adminSessions = new Map();    // hash -> { userId, role, expiresAt, pwdFp }
 const adminFails = new Map();
 const usage = new Map();            // userId -> { mo, dy, call, chat, media, day }
-const serverTraffic = { mo: '', outBytes: 0, inBytes: 0, dy: '', dayOut: 0 };
+const serverTraffic = { mo: '', outBytes: 0, inBytes: 0, dy: '', dayOut: 0, monthActiveSec: 0 };
+const firestoreStats = { dy: '', reads: 0, writes: 0, docSizes: { core: 0, servers: 0, history: 0, media: 0, admin: 0 } };
 let closedMode = false;
 let cameraEnabled = false;
 let latestAnnouncement = null;    // { id, text, level: 'info'|'warning'|'update', at }
@@ -217,7 +245,23 @@ function firestoreMediaUrl(mediaId) {
   return `https://firestore.googleapis.com/v1/projects/${fcmServiceAccount.projectId}/databases/(default)/documents/semcord_media/${mediaId}`;
 }
 
+function firestoreAvatarUrl(userId) {
+  return `https://firestore.googleapis.com/v1/projects/${fcmServiceAccount.projectId}/databases/(default)/documents/semcord_avatars/${userId}`;
+}
+
+function countFirestoreOp(kind) {
+  refreshDateKeys();
+  if (firestoreStats.dy !== curDay) {
+    firestoreStats.dy = curDay;
+    firestoreStats.reads = 0;
+    firestoreStats.writes = 0;
+  }
+  if (kind === 'read') firestoreStats.reads++;
+  else firestoreStats.writes++;
+}
+
 async function firestoreReadDoc(docName, token) {
+  countFirestoreOp('read');
   const resp = await fetchWithTimeout(firestoreDocUrl(docName), {
     headers: { Authorization: `Bearer ${token}` },
   }, 6000);
@@ -225,15 +269,19 @@ async function firestoreReadDoc(docName, token) {
   if (!resp.ok) throw new Error(`GET ${docName} HTTP ${resp.status}`);
   const doc = await resp.json();
   const str = doc?.fields?.json?.stringValue;
+  if (str) firestoreStats.docSizes[docName] = Buffer.byteLength(str, 'utf8');
   return str ? JSON.parse(str) : null;
 }
 
 async function firestoreWriteDoc(docName, obj, token) {
   const jsonStr = JSON.stringify(obj);
-  if (Buffer.byteLength(jsonStr, 'utf8') > 750 * 1024) {
-    console.warn(`[Firestore] doc ${docName} skipped (>750 KB)`);
+  const bytes = Buffer.byteLength(jsonStr, 'utf8');
+  firestoreStats.docSizes[docName] = bytes;
+  if (bytes > FIRESTORE_DOC_LIMIT_BYTES) {
+    console.warn(`[Firestore] doc ${docName} skipped (>${Math.round(FIRESTORE_DOC_LIMIT_BYTES / 1024)} KB)`);
     return;
   }
+  countFirestoreOp('write');
   const resp = await fetchWithTimeout(firestoreDocUrl(docName), {
     method: 'PATCH',
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
@@ -310,10 +358,16 @@ function refreshDateKeys(now = Date.now()) {
     serverTraffic.mo = curMonth;
     serverTraffic.outBytes = 0;
     serverTraffic.inBytes = 0;
+    serverTraffic.monthActiveSec = 0;
   }
   if (serverTraffic.dy !== curDay) {
     serverTraffic.dy = curDay;
     serverTraffic.dayOut = 0;
+  }
+  if (firestoreStats.dy !== curDay) {
+    firestoreStats.dy = curDay;
+    firestoreStats.reads = 0;
+    firestoreStats.writes = 0;
   }
 }
 refreshDateKeys();
@@ -391,7 +445,7 @@ function sendHttpJson(res, status, obj) {
     'X-Content-Type-Options': 'nosniff',
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, X-User-Id, X-Ts, X-Signature, X-Admin-Token, X-AI-Api-Key, X-Media-Id, X-Server-Id, X-To-Peer, X-Dm-Voice',
+    'Access-Control-Allow-Headers': 'Content-Type, X-User-Id, X-Ts, X-Signature, X-Admin-Token, X-AI-Api-Key, X-AI-Provider, X-Audio-Mime, X-Media-Id, X-Server-Id, X-To-Peer, X-Dm-Voice',
   });
   res.end(body);
 }
@@ -442,6 +496,7 @@ async function storeMediaBlob(mediaId, buf, owner) {
   if (fcmServiceAccount) {
     const token = await getGoogleToken();
     if (token) {
+      countFirestoreOp('write');
       const resp = await fetchWithTimeout(firestoreMediaUrl(mediaId), {
         method: 'PATCH',
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
@@ -479,6 +534,7 @@ async function loadMediaBlob(mediaId) {
   if (fcmServiceAccount) {
     const token = await getGoogleToken();
     if (token) {
+      countFirestoreOp('read');
       const resp = await fetchWithTimeout(firestoreMediaUrl(mediaId), {
         headers: { Authorization: `Bearer ${token}` },
       }, 12000);
@@ -507,9 +563,147 @@ function removeMediaBlob(mediaId) {
   try { if (fs.existsSync(diskPath)) fs.unlinkSync(diskPath); } catch {}
   if (fcmServiceAccount) {
     getGoogleToken()
-      .then((tok) => tok ? fetchWithTimeout(firestoreMediaUrl(mediaId), { method: 'DELETE', headers: { Authorization: `Bearer ${tok}` } }, 8000) : null)
+      .then((tok) => {
+        if (!tok) return null;
+        countFirestoreOp('write');
+        return fetchWithTimeout(firestoreMediaUrl(mediaId), { method: 'DELETE', headers: { Authorization: `Bearer ${tok}` } }, 8000);
+      })
       .catch(() => {});
   }
+}
+
+// --- Custom Avatars (Static WebP/PNG/JPEG <= 32 KB, Animated GIF <= 240 KB) ---
+function detectAvatarMime(buf) {
+  if (!buf || buf.length < 12) return null;
+  const ascii6 = buf.subarray(0, 6).toString('ascii');
+  if (ascii6 === 'GIF87a' || ascii6 === 'GIF89a') return 'image/gif';
+  if (buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') return 'image/webp';
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  return null;
+}
+
+function avatarCachePut(userId, buf) {
+  const prev = avatarCache.get(userId);
+  if (prev) { avatarCache.delete(userId); avatarCacheBytes -= prev.length; }
+  avatarCache.set(userId, buf);
+  avatarCacheBytes += buf.length;
+  while (avatarCacheBytes > AVATAR_CACHE_MAX_BYTES && avatarCache.size > 0) {
+    const [oldUid, oldBuf] = avatarCache.entries().next().value;
+    avatarCache.delete(oldUid);
+    avatarCacheBytes -= oldBuf.length;
+  }
+}
+
+function avatarTotalBytes() {
+  let total = 0;
+  for (const a of avatarIndex.values()) total += a.size || 0;
+  return total;
+}
+
+function removeAvatarBlob(userId, updateProfile = true) {
+  avatarIndex.delete(userId);
+  const cached = avatarCache.get(userId);
+  if (cached) { avatarCache.delete(userId); avatarCacheBytes -= cached.length; }
+  const diskPath = path.join(AVATAR_DIR, userId);
+  try { if (fs.existsSync(diskPath)) fs.unlinkSync(diskPath); } catch {}
+  if (updateProfile) {
+    const prof = profiles.get(userId);
+    if (prof) { prof.avatarHash = ''; prof.updatedAt = Date.now(); }
+    const live = clients.get(userId);
+    if (live) live.avatarHash = '';
+  }
+  if (fcmServiceAccount) {
+    getGoogleToken()
+      .then((tok) => {
+        if (!tok) return null;
+        countFirestoreOp('write');
+        return fetchWithTimeout(firestoreAvatarUrl(userId), { method: 'DELETE', headers: { Authorization: `Bearer ${tok}` } }, 8000);
+      })
+      .catch(() => {});
+  }
+}
+
+function makeRoomForAvatar(newSize, excludeUserId) {
+  let total = avatarTotalBytes() - (avatarIndex.get(excludeUserId)?.size || 0);
+  if (total + newSize <= AVATAR_TOTAL_CAP_BYTES) return;
+  const oldest = Array.from(avatarIndex.entries())
+    .filter(([u]) => u !== excludeUserId)
+    .sort((a, b) => (a[1].updatedAt || 0) - (b[1].updatedAt || 0));
+  for (const [uid, meta] of oldest) {
+    if (total + newSize <= AVATAR_TOTAL_CAP_BYTES) break;
+    total -= meta.size || 0;
+    removeAvatarBlob(uid, true);
+  }
+}
+
+async function storeAvatarBlob(userId, buf, mime) {
+  const hash = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 12);
+  makeRoomForAvatar(buf.length, userId);
+  if (fcmServiceAccount) {
+    const token = await getGoogleToken();
+    if (token) {
+      countFirestoreOp('write');
+      const resp = await fetchWithTimeout(firestoreAvatarUrl(userId), {
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fields: {
+            data: { bytesValue: buf.toString('base64') },
+            mime: { stringValue: mime },
+            hash: { stringValue: hash },
+            updatedAt: { integerValue: String(Date.now()) },
+          },
+        }),
+      }, 15000);
+      if (!resp.ok) throw new Error(`Firestore avatar PUT HTTP ${resp.status}`);
+      avatarCachePut(userId, buf);
+      avatarIndex.set(userId, { hash, mime, size: buf.length, updatedAt: Date.now() });
+      return hash;
+    }
+  }
+  fs.mkdirSync(AVATAR_DIR, { recursive: true });
+  fs.writeFileSync(path.join(AVATAR_DIR, userId), buf);
+  avatarCachePut(userId, buf);
+  avatarIndex.set(userId, { hash, mime, size: buf.length, updatedAt: Date.now() });
+  return hash;
+}
+
+async function loadAvatarBlob(userId) {
+  const meta = avatarIndex.get(userId);
+  if (!meta) return null;
+  const cached = avatarCache.get(userId);
+  if (cached) {
+    avatarCache.delete(userId);
+    avatarCache.set(userId, cached);
+    return { buf: cached, mime: meta.mime, hash: meta.hash };
+  }
+  const diskPath = path.join(AVATAR_DIR, userId);
+  if (fs.existsSync(diskPath)) {
+    const buf = fs.readFileSync(diskPath);
+    avatarCachePut(userId, buf);
+    return { buf, mime: meta.mime, hash: meta.hash };
+  }
+  if (fcmServiceAccount) {
+    const token = await getGoogleToken();
+    if (token) {
+      countFirestoreOp('read');
+      const resp = await fetchWithTimeout(firestoreAvatarUrl(userId), {
+        headers: { Authorization: `Bearer ${token}` },
+      }, 10000);
+      if (resp.status === 404) return null;
+      if (!resp.ok) throw new Error(`Firestore avatar GET HTTP ${resp.status}`);
+      const doc = await resp.json();
+      const b64 = doc?.fields?.data?.bytesValue;
+      const mime = doc?.fields?.mime?.stringValue || meta.mime;
+      if (b64) {
+        const buf = Buffer.from(b64, 'base64');
+        avatarCachePut(userId, buf);
+        return { buf, mime, hash: meta.hash };
+      }
+    }
+  }
+  return null;
 }
 
 function makeRoomForMedia(size) {
@@ -537,6 +731,7 @@ function exportSnapshot() {
     serverInvites: Object.fromEntries(serverInvites),
     channelHistory: Object.fromEntries(channelHistory),
     mediaIndex: Object.fromEntries(mediaIndex),
+    avatarIndex: Object.fromEntries(avatarIndex),
     admin: {
       adminUserId,
       closedMode,
@@ -545,11 +740,14 @@ function exportSnapshot() {
       updateManifest,
       bannedUsers: Object.fromEntries(bannedUsers),
       deletedUsers: Object.fromEntries(deletedUsers),
+      subAdmins: Object.fromEntries(subAdmins),
+      globalMutedUsers: Object.fromEntries(globalMutedUsers),
       approvedUsers: Array.from(approvedUsers),
       pendingDevices: Object.fromEntries(pendingDevices),
       adminSessions: Object.fromEntries(adminSessions),
       usage: Object.fromEntries(usage),
       serverTraffic,
+      firestoreStats: { dy: firestoreStats.dy, reads: firestoreStats.reads, writes: firestoreStats.writes },
       pingSchedule,
     },
   };
@@ -578,6 +776,7 @@ function applySnapshot(snap) {
   loadMap(serverInvites, snap.serverInvites);
   loadMap(channelHistory, snap.channelHistory);
   loadMap(mediaIndex, snap.mediaIndex);
+  loadMap(avatarIndex, snap.avatarIndex);
   if (snap.admin && typeof snap.admin === 'object') {
     if (!ADMIN_USER_ID_ENV && snap.admin.adminUserId) {
       adminUserId = String(snap.admin.adminUserId);
@@ -588,12 +787,19 @@ function applySnapshot(snap) {
     updateManifest = snap.admin.updateManifest || null;
     loadMap(bannedUsers, snap.admin.bannedUsers);
     loadMap(deletedUsers, snap.admin.deletedUsers);
+    loadMap(subAdmins, snap.admin.subAdmins);
+    loadMap(globalMutedUsers, snap.admin.globalMutedUsers);
     approvedUsers.clear();
     for (const u of snap.admin.approvedUsers || []) approvedUsers.add(String(u));
     loadMap(pendingDevices, snap.admin.pendingDevices);
     loadMap(adminSessions, snap.admin.adminSessions);
     loadMap(usage, snap.admin.usage);
     if (snap.admin.serverTraffic) Object.assign(serverTraffic, snap.admin.serverTraffic);
+    if (snap.admin.firestoreStats && snap.admin.firestoreStats.dy === curDay) {
+      firestoreStats.dy = curDay;
+      firestoreStats.reads = Math.max(firestoreStats.reads, Number(snap.admin.firestoreStats.reads || 0));
+      firestoreStats.writes = Math.max(firestoreStats.writes, Number(snap.admin.firestoreStats.writes || 0));
+    }
     if (snap.admin.pingSchedule) Object.assign(pingSchedule, snap.admin.pingSchedule);
   }
 }
@@ -644,6 +850,7 @@ async function loadCloudStore() {
       dmHistory: hist?.dmHistory,
       channelHistory: hist?.channelHistory,
       mediaIndex: med?.mediaIndex,
+      avatarIndex: med?.avatarIndex,
       admin: adm,
     });
     cloudStoreOk = true;
@@ -674,7 +881,7 @@ async function saveCloudStore() {
         pendingServerInvites: snap.pendingServerInvites,
       }, tok),
       firestoreWriteDoc('history', { dmHistory: snap.dmHistory, channelHistory: snap.channelHistory }, tok),
-      firestoreWriteDoc('media', { mediaIndex: snap.mediaIndex }, tok),
+      firestoreWriteDoc('media', { mediaIndex: snap.mediaIndex, avatarIndex: snap.avatarIndex }, tok),
       firestoreWriteDoc('admin', snap.admin, tok),
     ]);
     cloudStoreOk = true;
@@ -714,6 +921,7 @@ function serializeMember(m) {
     displayName: live?.displayName || prof.displayName || 'Участник',
     tag: prof.tag || computeUserTag(m.userId),
     avatarColor: live?.avatarColor || prof.avatarColor || '#5865F2',
+    avatarHash: live?.avatarHash ?? prof.avatarHash ?? '',
     role: m.role || 'member',
     status: getPublicUserStatus(m.userId),
     customStatus: live?.customStatus ?? prof.customStatus ?? '',
@@ -926,6 +1134,7 @@ function serializePeerAsFriend(uid, since = Date.now()) {
     tag: prof.tag || computeUserTag(uid),
     displayName: live?.displayName || prof.displayName || 'Контакт',
     avatarColor: live?.avatarColor || prof.avatarColor || '#5865F2',
+    avatarHash: live?.avatarHash ?? prof.avatarHash ?? '',
     customStatus: live?.customStatus ?? prof.customStatus ?? '',
     x25519PubB64: prof.x25519Pub || live?.x25519Pub || '',
     ed25519PubB64: prof.ed25519Pub || live?.ed25519Pub || '',
@@ -959,6 +1168,7 @@ function getIncomingFriendInvites(userId) {
       fromName: live?.displayName || prof.displayName || 'Пользователь',
       fromTag: prof.tag || computeUserTag(inv.from),
       fromAvatarColor: live?.avatarColor || prof.avatarColor || '#5865F2',
+      fromAvatarHash: live?.avatarHash ?? prof.avatarHash ?? '',
       fromX25519Pub: prof.x25519Pub || '',
       fromEd25519Pub: prof.ed25519Pub || '',
       ts: inv.ts,
@@ -980,6 +1190,7 @@ function getOutgoingFriendInvites(userId) {
       toName: live?.displayName || prof.displayName || 'Пользователь',
       toTag: prof.tag || computeUserTag(inv.to),
       toAvatarColor: live?.avatarColor || prof.avatarColor || '#5865F2',
+      toAvatarHash: live?.avatarHash ?? prof.avatarHash ?? '',
       ts: inv.ts,
     });
   }
@@ -1012,11 +1223,13 @@ function broadcastPresence(userId) {
   const live = clients.get(userId);
   const prof = profiles.get(userId);
   const customStatus = live?.customStatus ?? prof?.customStatus ?? '';
+  const avatarHash = live?.avatarHash ?? prof?.avatarHash ?? '';
   const payload = {
     type: 'presence_update',
     userId,
     status,
     customStatus,
+    avatarHash,
     lastSeenAt: Date.now(),
   };
   const notified = new Set([userId]);
@@ -1039,9 +1252,50 @@ function broadcastPresence(userId) {
   }
 }
 
-function buildAdminStats() {
+function getUserRoomMuteState(userId) {
+  for (const room of voiceRooms.values()) {
+    const p = room.participants.get(userId);
+    if (p) return Boolean(p.roomMuted);
+  }
+  return false;
+}
+
+function computeSnapshotDocSizes() {
+  const snap = exportSnapshot();
+  const byteLen = (o) => Buffer.byteLength(JSON.stringify(o), 'utf8');
+  return {
+    core: byteLen({
+      profiles: snap.profiles,
+      friendships: snap.friendships,
+      pendingFriendInvites: snap.pendingFriendInvites,
+      blockedUsers: snap.blockedUsers,
+      offlineQueue: snap.offlineQueue,
+    }),
+    servers: byteLen({
+      servers: snap.servers,
+      serverInvites: snap.serverInvites,
+      pendingServerInvites: snap.pendingServerInvites,
+    }),
+    history: byteLen({ dmHistory: snap.dmHistory, channelHistory: snap.channelHistory }),
+    media: byteLen({ mediaIndex: snap.mediaIndex, avatarIndex: snap.avatarIndex }),
+    admin: byteLen(snap.admin),
+  };
+}
+
+function buildAdminStats(role = 'owner') {
   const now = Date.now();
   refreshDateKeys(now);
+  const dt = new Date(now);
+  const daysInMonth = new Date(Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth() + 1, 0)).getUTCDate();
+  const dayOfMonth = Math.max(1, dt.getUTCDate());
+  const daysLeftInMonth = Math.max(0, daysInMonth - dayOfMonth);
+  const avgDailyOutBytes = Math.round(serverTraffic.outBytes / dayOfMonth);
+  const projectedMonthOutBytes = Math.round(avgDailyOutBytes * daysInMonth);
+  const remainingOutBytes = Math.max(0, RENDER_MONTHLY_LIMIT_BYTES - serverTraffic.outBytes);
+  const estimatedDaysLeft = avgDailyOutBytes > 0 ? Math.min(999, Math.round(remainingOutBytes / avgDailyOutBytes)) : 999;
+  const docSizes = computeSnapshotDocSizes();
+  firestoreStats.docSizes = docSizes;
+
   const serverCountByUser = new Map();
   const serverSummaries = [];
   for (const srv of servers.values()) {
@@ -1084,12 +1338,16 @@ function buildAdminStats() {
       tag: prof.tag || computeUserTag(uid),
       appVersion: prof.appVersion || '',
       osVersion: prof.osVersion || '',
-      lastIp: live?.lastIp || prof.lastIp || '',
+      lastIp: role === 'owner' ? (live?.lastIp || prof.lastIp || '') : '',
       online: Boolean(live && live.ws.readyState === 1),
       lastSeenAt: live ? now : Number(prof.updatedAt || 0),
       banned: bannedUsers.has(uid),
       approved: !closedMode || uid === adminUserId || approvedUsers.has(uid),
       isAdmin: Boolean(adminUserId && uid === adminUserId),
+      isSubAdmin: subAdmins.has(uid),
+      globalMuted: globalMutedUsers.has(uid),
+      roomMuted: getUserRoomMuteState(uid),
+      avatarHash: live?.avatarHash ?? prof.avatarHash ?? '',
       monthBytes: call + chat + media,
       callBytes: call,
       chatBytes: chat,
@@ -1100,8 +1358,20 @@ function buildAdminStats() {
     });
   }
   devices.sort((a, b) => (Number(b.online) - Number(a.online)) || (b.monthBytes - a.monthBytes));
+  const subAdminList = Array.from(subAdmins.entries()).map(([uid, info]) => {
+    const prof = profiles.get(uid) || {};
+    const live = clients.get(uid);
+    return {
+      userId: uid,
+      displayName: live?.displayName || prof.displayName || 'Админ',
+      tag: prof.tag || computeUserTag(uid),
+      grantedAt: Number(info?.at || 0),
+    };
+  });
   return {
     ok: true,
+    role,
+    subAdmins: role === 'owner' ? subAdminList : [],
     server: {
       version: SERVER_VERSION,
       region: REGION,
@@ -1111,6 +1381,26 @@ function buildAdminStats() {
       monthInBytes: serverTraffic.inBytes,
       todayOutBytes: serverTraffic.dayOut,
       monthlyLimitBytes: RENDER_MONTHLY_LIMIT_BYTES,
+      monthActiveSec: Number(serverTraffic.monthActiveSec || 0),
+      monthlyHoursLimit: RENDER_MONTHLY_HOURS_LIMIT,
+      avgDailyOutBytes,
+      projectedMonthOutBytes,
+      daysInMonth,
+      daysLeftInMonth,
+      estimatedDaysLeft,
+      memoryRssBytes: process.memoryUsage().rss,
+      memoryLimitBytes: RENDER_MEMORY_LIMIT_BYTES,
+      avatarsCount: avatarIndex.size,
+      avatarsBytes: avatarTotalBytes(),
+      avatarsCapBytes: AVATAR_TOTAL_CAP_BYTES,
+      firestore: {
+        dayReads: firestoreStats.reads,
+        dayWrites: firestoreStats.writes,
+        readLimit: FIRESTORE_DAILY_READ_LIMIT,
+        writeLimit: FIRESTORE_DAILY_WRITE_LIMIT,
+        docSizes,
+        docLimitBytes: FIRESTORE_DOC_LIMIT_BYTES,
+      },
       onlineUsers: clients.size,
       devicesTotal: profiles.size,
       serversTotal: servers.size,
@@ -1137,23 +1427,42 @@ function buildAdminStats() {
     },
     devices: devices.slice(0, 300),
     servers: serverSummaries,
-    pending: Array.from(pendingDevices.values()).slice(0, 50),
+    pending: role === 'owner' ? Array.from(pendingDevices.values()).slice(0, 50) : [],
     ts: now,
   };
 }
 
-function isValidAdminSession(req) {
+function getAdminSession(req) {
   const tok = String(req.headers['x-admin-token'] || '').trim();
-  if (!tok) return false;
+  if (!tok) return null;
   const key = hashAdminToken(tok);
   const s = adminSessions.get(key);
-  if (!s) return false;
-  if (Date.now() > s.expiresAt || (ADMIN_PWD_FP && s.pwdFp !== ADMIN_PWD_FP)) {
+  if (!s) return null;
+  if (Date.now() > s.expiresAt) {
     adminSessions.delete(key);
     scheduleSave();
-    return false;
+    return null;
   }
-  return s.userId === adminUserId;
+  const role = s.role || 'owner';
+  if (role === 'owner') {
+    if (ADMIN_PWD_FP && s.pwdFp !== ADMIN_PWD_FP) {
+      adminSessions.delete(key);
+      scheduleSave();
+      return null;
+    }
+    if (s.userId !== adminUserId) return null;
+    return { userId: s.userId, role: 'owner', tokenKey: key };
+  }
+  if (!subAdmins.has(s.userId) && s.userId !== adminUserId) {
+    adminSessions.delete(key);
+    scheduleSave();
+    return null;
+  }
+  return { userId: s.userId, role: s.userId === adminUserId ? 'owner' : 'subadmin', tokenKey: key };
+}
+
+function isValidAdminSession(req) {
+  return Boolean(getAdminSession(req));
 }
 
 function isAdminLocked(key) {
@@ -1250,6 +1559,9 @@ function deleteUserProfile(userId) {
   approvedUsers.delete(userId);
   pendingDevices.delete(userId);
   bannedUsers.delete(userId);
+  subAdmins.delete(userId);
+  globalMutedUsers.delete(userId);
+  removeAvatarBlob(userId, false);
   offlineQueue.delete(userId);
   usage.delete(userId);
   mediaQuota.delete(userId);
@@ -1314,7 +1626,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(204, {
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, X-User-Id, X-Ts, X-Signature, X-Admin-Token, X-AI-Api-Key, X-Media-Id, X-Server-Id, X-To-Peer, X-Dm-Voice',
+      'Access-Control-Allow-Headers': 'Content-Type, X-User-Id, X-Ts, X-Signature, X-Admin-Token, X-AI-Api-Key, X-AI-Provider, X-Audio-Mime, X-Media-Id, X-Server-Id, X-To-Peer, X-Dm-Voice',
     });
     res.end();
     return;
@@ -1347,7 +1659,7 @@ const server = http.createServer(async (req, res) => {
     }
     return sendHttpJson(res, 200, {
       version: SERVER_VERSION,
-      build: 4,
+      build: 5,
       downloadUrl: '',
       sha256: '',
       changelog: '',
@@ -1366,6 +1678,7 @@ const server = http.createServer(async (req, res) => {
         tag: prof.tag || computeUserTag(uid),
         displayName: prof.displayName,
         avatarColor: prof.avatarColor || '#5865F2',
+        avatarHash: prof.avatarHash || '',
         customStatus: prof.customStatus || '',
         x25519PubB64: prof.x25519Pub,
         ed25519PubB64: prof.ed25519Pub,
@@ -1373,6 +1686,104 @@ const server = http.createServer(async (req, res) => {
         lastSeenAt: clients.has(uid) ? Date.now() : Number(prof.updatedAt || 0),
       },
     });
+  }
+
+  // --- Custom Avatar API (Static WebP/PNG/JPEG <= 32 KB, Animated GIF <= 240 KB) ---
+  if (req.method === 'POST' && pathname === '/api/avatar/upload') {
+    try {
+      const userId = String(req.headers['x-user-id'] || '').trim();
+      const ts = Number(req.headers['x-ts'] || 0);
+      const signature = String(req.headers['x-signature'] || '').trim();
+      if (!userId || !ts || !signature) return sendHttpJson(res, 400, { ok: false, error: 'Missing avatar headers' });
+      if (!isAccessAllowed(userId)) return sendHttpJson(res, 403, { ok: false, error: 'Access denied' });
+      if (Math.abs(Date.now() - ts) > 5 * 60 * 1000) return sendHttpJson(res, 400, { ok: false, error: 'Timestamp expired' });
+      const buf = await readRawBody(req, AVATAR_GIF_MAX_BYTES);
+      if (!buf.length) return sendHttpJson(res, 400, { ok: false, error: 'Empty avatar' });
+      if (!verifyUserSignature(userId, `semcord-avatar-up:${userId}:${ts}:${buf.length}`, signature)) {
+        return sendHttpJson(res, 403, { ok: false, error: 'Invalid avatar signature' });
+      }
+      const mime = detectAvatarMime(buf);
+      if (!mime) return sendHttpJson(res, 400, { ok: false, error: 'Поддерживаются только WebP, PNG, JPG или GIF' });
+      if (mime !== 'image/gif' && buf.length > AVATAR_STATIC_MAX_BYTES) {
+        return sendHttpJson(res, 413, { ok: false, error: 'Статичная аватарка больше 32 КБ' });
+      }
+      if (mime === 'image/gif' && buf.length > AVATAR_GIF_MAX_BYTES) {
+        return sendHttpJson(res, 413, { ok: false, error: 'GIF-аватарка больше 240 КБ' });
+      }
+      const hash = await storeAvatarBlob(userId, buf, mime);
+      const prof = profiles.get(userId);
+      if (prof) { prof.avatarHash = hash; prof.updatedAt = Date.now(); }
+      const live = clients.get(userId);
+      if (live) live.avatarHash = hash;
+      for (const room of voiceRooms.values()) {
+        const p = room.participants.get(userId);
+        if (p) {
+          p.avatarHash = hash;
+          broadcastToServer(room.serverId, { type: 'voice_room_state', room: serializeVoiceRoom(room) });
+        }
+      }
+      serverTraffic.inBytes += buf.length;
+      addUsage(userId, 'media', buf.length);
+      broadcastPresence(userId);
+      scheduleSave();
+      return sendHttpJson(res, 200, { ok: true, avatarHash: hash, mime, size: buf.length });
+    } catch (err) {
+      return sendHttpJson(res, err?.message === 'Body too large' ? 413 : 500, { ok: false, error: err?.message || 'Avatar upload error' });
+    }
+  }
+
+  if (req.method === 'DELETE' && pathname === '/api/avatar') {
+    try {
+      const userId = String(req.headers['x-user-id'] || '').trim();
+      const ts = Number(req.headers['x-ts'] || 0);
+      const signature = String(req.headers['x-signature'] || '').trim();
+      if (!userId || !ts || !signature) return sendHttpJson(res, 400, { ok: false, error: 'Missing avatar headers' });
+      if (!isAccessAllowed(userId)) return sendHttpJson(res, 403, { ok: false, error: 'Access denied' });
+      if (Math.abs(Date.now() - ts) > 5 * 60 * 1000) return sendHttpJson(res, 400, { ok: false, error: 'Timestamp expired' });
+      if (!verifyUserSignature(userId, `semcord-avatar-del:${userId}:${ts}`, signature)) {
+        return sendHttpJson(res, 403, { ok: false, error: 'Invalid avatar signature' });
+      }
+      removeAvatarBlob(userId, true);
+      for (const room of voiceRooms.values()) {
+        const p = room.participants.get(userId);
+        if (p) {
+          p.avatarHash = '';
+          broadcastToServer(room.serverId, { type: 'voice_room_state', room: serializeVoiceRoom(room) });
+        }
+      }
+      broadcastPresence(userId);
+      scheduleSave();
+      return sendHttpJson(res, 200, { ok: true });
+    } catch (err) {
+      return sendHttpJson(res, 500, { ok: false, error: err?.message || 'Avatar delete error' });
+    }
+  }
+
+  const avatarGetMatch = pathname.match(/^\/api\/avatar\/([a-f0-9]{16})$/);
+  if (req.method === 'GET' && avatarGetMatch) {
+    try {
+      const uid = avatarGetMatch[1];
+      const loaded = await loadAvatarBlob(uid);
+      if (!loaded) {
+        res.writeHead(404, { 'Access-Control-Allow-Origin': '*', 'X-Content-Type-Options': 'nosniff' });
+        res.end();
+        return;
+      }
+      const reqV = String(reqUrl.searchParams.get('v') || '');
+      const cacheControl = reqV && reqV === loaded.hash ? 'public, max-age=31536000, immutable' : 'no-cache';
+      addServerOut(loaded.buf.length);
+      res.writeHead(200, {
+        'Content-Type': loaded.mime,
+        'Content-Length': String(loaded.buf.length),
+        'Cache-Control': cacheControl,
+        'X-Content-Type-Options': 'nosniff',
+        'Access-Control-Allow-Origin': '*',
+      });
+      res.end(loaded.buf);
+      return;
+    } catch (err) {
+      return sendHttpJson(res, 500, { ok: false, error: err?.message || 'Avatar read error' });
+    }
   }
 
   // --- Media API ---
@@ -1524,10 +1935,36 @@ const server = http.createServer(async (req, res) => {
         adminUserId = userId;
       }
       const token = crypto.randomBytes(24).toString('hex');
-      adminSessions.set(hashAdminToken(token), { userId, expiresAt: Date.now() + ADMIN_SESSION_MS, pwdFp: ADMIN_PWD_FP });
+      adminSessions.set(hashAdminToken(token), { userId, role: 'owner', expiresAt: Date.now() + ADMIN_SESSION_MS, pwdFp: ADMIN_PWD_FP });
       saveLocalStore();
       scheduleSave();
-      return sendHttpJson(res, 200, { ok: true, token, stats: buildAdminStats() });
+      return sendHttpJson(res, 200, { ok: true, role: 'owner', token, stats: buildAdminStats('owner') });
+    } catch (err) {
+      return sendHttpJson(res, 400, { ok: false, error: err?.message || 'Bad request' });
+    }
+  }
+
+  if (req.method === 'POST' && pathname === '/api/admin/sub-login') {
+    try {
+      const body = await readJsonBody(req, 8 * 1024);
+      const userId = String(body.userId || '').trim();
+      const ts = Number(body.ts || 0);
+      const signature = String(body.signature || '').trim();
+      if (!userId || !ts || !signature) return sendHttpJson(res, 400, { ok: false, error: 'Missing fields' });
+      if (!isAccessAllowed(userId)) return sendHttpJson(res, 403, { ok: false, error: 'Доступ запрещён' });
+      if (Math.abs(Date.now() - ts) > 5 * 60 * 1000) return sendHttpJson(res, 400, { ok: false, error: 'Время запроса истекло' });
+      if (!subAdmins.has(userId) && userId !== adminUserId) {
+        return sendHttpJson(res, 403, { ok: false, error: 'Нет прав младшего админа' });
+      }
+      if (!verifyUserSignature(userId, `semcord-subadmin:${userId}:${ts}`, signature)) {
+        return sendHttpJson(res, 403, { ok: false, error: 'Неверная подпись' });
+      }
+      const role = userId === adminUserId ? 'owner' : 'subadmin';
+      const token = crypto.randomBytes(24).toString('hex');
+      adminSessions.set(hashAdminToken(token), { userId, role, expiresAt: Date.now() + ADMIN_SESSION_MS, pwdFp: '' });
+      saveLocalStore();
+      scheduleSave();
+      return sendHttpJson(res, 200, { ok: true, role, token, stats: buildAdminStats(role) });
     } catch (err) {
       return sendHttpJson(res, 400, { ok: false, error: err?.message || 'Bad request' });
     }
@@ -1543,19 +1980,109 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'GET' && pathname === '/api/admin/stats') {
-    if (!isValidAdminSession(req)) return sendHttpJson(res, 401, { ok: false, error: 'Сессия истекла' });
-    return sendHttpJson(res, 200, buildAdminStats());
+    const sess = getAdminSession(req);
+    if (!sess) return sendHttpJson(res, 401, { ok: false, error: 'Сессия истекла' });
+    return sendHttpJson(res, 200, buildAdminStats(sess.role));
   }
 
   if (req.method === 'POST' && pathname === '/api/admin/action') {
-    if (!isValidAdminSession(req)) return sendHttpJson(res, 401, { ok: false, error: 'Сессия истекла' });
+    const sess = getAdminSession(req);
+    if (!sess) return sendHttpJson(res, 401, { ok: false, error: 'Сессия истекла' });
     try {
       const body = await readJsonBody(req, 8 * 1024);
       const action = String(body.action || '').trim();
       const targetId = String(body.userId || '').trim();
+      const isOwner = sess.role === 'owner';
+
+      if (!isOwner && !SUBADMIN_ACTIONS.has(action)) {
+        return sendHttpJson(res, 403, { ok: false, error: 'Недостаточно прав (только главный админ)' });
+      }
+      if (!isOwner && targetId && (targetId === adminUserId || subAdmins.has(targetId))) {
+        return sendHttpJson(res, 403, { ok: false, error: 'Нельзя применить к главному или другому админу' });
+      }
+
       if (action === 'ban' && targetId) banUser(targetId);
       else if (action === 'unban' && targetId) { bannedUsers.delete(targetId); saveLocalStore(); scheduleSave(); }
-      else if (action === 'kick' && targetId) {
+      else if (action === 'grant_subadmin' && targetId) {
+        if (targetId === adminUserId) return sendHttpJson(res, 400, { ok: false, error: 'Вы уже главный админ' });
+        if (!profiles.has(targetId)) return sendHttpJson(res, 404, { ok: false, error: 'Пользователь не найден' });
+        subAdmins.set(targetId, { grantedBy: sess.userId, at: Date.now() });
+        enqueueOrDeliver(targetId, { type: 'subadmin_status', isSubAdmin: true }, true);
+        saveLocalStore();
+        scheduleSave();
+      } else if (action === 'revoke_subadmin' && targetId) {
+        subAdmins.delete(targetId);
+        for (const [tk, s] of Array.from(adminSessions.entries())) {
+          if (s.userId === targetId && s.role === 'subadmin') adminSessions.delete(tk);
+        }
+        enqueueOrDeliver(targetId, { type: 'subadmin_status', isSubAdmin: false }, true);
+        saveLocalStore();
+        scheduleSave();
+      } else if (action === 'mute_global' && targetId) {
+        if (targetId === adminUserId) return sendHttpJson(res, 400, { ok: false, error: 'Нельзя замутить главного админа' });
+        globalMutedUsers.set(targetId, { by: sess.userId, at: Date.now() });
+        for (const room of voiceRooms.values()) {
+          const p = room.participants.get(targetId);
+          if (p) {
+            p.globalMuted = true;
+            room.updatedAt = Date.now();
+            broadcastToServer(room.serverId, { type: 'voice_room_state', room: serializeVoiceRoom(room) });
+          }
+        }
+        enqueueOrDeliver(targetId, { type: 'voice_moderation', globalMuted: true, roomMuted: getUserRoomMuteState(targetId) });
+        saveLocalStore();
+        scheduleSave();
+      } else if (action === 'unmute_global' && targetId) {
+        globalMutedUsers.delete(targetId);
+        for (const room of voiceRooms.values()) {
+          const p = room.participants.get(targetId);
+          if (p) {
+            p.globalMuted = false;
+            room.updatedAt = Date.now();
+            broadcastToServer(room.serverId, { type: 'voice_room_state', room: serializeVoiceRoom(room) });
+          }
+        }
+        enqueueOrDeliver(targetId, { type: 'voice_moderation', globalMuted: false, roomMuted: getUserRoomMuteState(targetId) });
+        saveLocalStore();
+        scheduleSave();
+      } else if (action === 'mute_room' && targetId) {
+        if (targetId === adminUserId) return sendHttpJson(res, 400, { ok: false, error: 'Нельзя замутить главного админа' });
+        const reqRoomId = String(body.roomId || '').trim();
+        let hitRoom = null;
+        for (const room of voiceRooms.values()) {
+          if (reqRoomId && room.roomId !== reqRoomId) continue;
+          const p = room.participants.get(targetId);
+          if (p) {
+            p.roomMuted = true;
+            room.updatedAt = Date.now();
+            hitRoom = room;
+            broadcastToServer(room.serverId, { type: 'voice_room_state', room: serializeVoiceRoom(room) });
+          }
+        }
+        enqueueOrDeliver(targetId, {
+          type: 'voice_moderation',
+          globalMuted: globalMutedUsers.has(targetId),
+          roomMuted: Boolean(hitRoom),
+          roomId: hitRoom?.roomId || reqRoomId,
+        });
+      } else if (action === 'unmute_room' && targetId) {
+        const reqRoomId = String(body.roomId || '').trim();
+        for (const room of voiceRooms.values()) {
+          if (reqRoomId && room.roomId !== reqRoomId) continue;
+          const p = room.participants.get(targetId);
+          if (p) {
+            p.roomMuted = false;
+            room.updatedAt = Date.now();
+            broadcastToServer(room.serverId, { type: 'voice_room_state', room: serializeVoiceRoom(room) });
+          }
+        }
+        enqueueOrDeliver(targetId, {
+          type: 'voice_moderation',
+          globalMuted: globalMutedUsers.has(targetId),
+          roomMuted: false,
+          roomId: reqRoomId,
+        });
+      } else if (action === 'kick' && targetId) {
         if (targetId === adminUserId) return sendHttpJson(res, 400, { ok: false, error: 'Нельзя отключить администратора' });
         const live = clients.get(targetId);
         if (live) { sendJson(live.ws, { type: 'auth_error', code: 'KICKED', error: 'Отключён администратором' }); try { live.ws.close(4012, 'Kicked'); } catch {} }
@@ -1683,7 +2210,7 @@ const server = http.createServer(async (req, res) => {
       } else {
         return sendHttpJson(res, 400, { ok: false, error: 'Unknown action' });
       }
-      return sendHttpJson(res, 200, buildAdminStats());
+      return sendHttpJson(res, 200, buildAdminStats(sess.role));
     } catch (err) {
       return sendHttpJson(res, 400, { ok: false, error: err?.message || 'Bad request' });
     }
@@ -1704,7 +2231,7 @@ const server = http.createServer(async (req, res) => {
     if (!userId || !ts || !signature) return sendHttpJson(res, 401, { ok: false, error: 'Missing AI auth headers' });
     if (!verifyUserSignature(userId, `semcord-ai:${userId}:${ts}`, signature)) return sendHttpJson(res, 403, { ok: false, error: 'Invalid signature' });
     try {
-      const body = await readJsonBody(req, 32 * 1024);
+      const body = await readJsonBody(req, 64 * 1024);
       const targetUrl = new URL(String(body.providerUrl || ''));
       if (targetUrl.protocol !== 'https:' || !ALLOWED_AI_HOSTS.has(targetUrl.hostname)) {
         return sendHttpJson(res, 403, { ok: false, error: `Host not allowed: ${targetUrl.hostname}` });
@@ -1716,17 +2243,94 @@ const server = http.createServer(async (req, res) => {
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
         body: JSON.stringify({
           model: body.model,
-          messages: Array.isArray(body.messages) ? body.messages.slice(0, 10) : [],
-          max_tokens: Math.min(Math.max(Number(body.max_tokens || 500), 64), 800),
-          temperature: typeof body.temperature === 'number' ? body.temperature : 0.2,
+          messages: Array.isArray(body.messages) ? body.messages.slice(0, 12) : [],
+          max_tokens: Math.min(Math.max(Number(body.max_tokens || 600), 64), 1200),
+          temperature: typeof body.temperature === 'number' ? body.temperature : 0.7,
         }),
-      }, 20000);
+      }, 25000);
       const txt = await upstream.text();
-      res.writeHead(upstream.status, { 'Content-Type': 'application/json; charset=utf-8', 'Access-Control-Allow-Origin': '*' });
+      res.writeHead(upstream.status, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'X-Content-Type-Options': 'nosniff',
+        'Access-Control-Allow-Origin': '*',
+      });
       res.end(txt);
       return;
     } catch (err) {
       return sendHttpJson(res, 502, { ok: false, error: err?.message || 'AI proxy error' });
+    }
+  }
+
+  // --- AI Voice Transcription (Groq Whisper / Gemini Audio) ---
+  if (req.method === 'POST' && pathname === '/api/ai-whisper') {
+    const ip = getClientIp(req) || 'unknown';
+    const now = Date.now();
+    const bucket = aiRateBuckets.get(ip);
+    if (!bucket || now > bucket.resetAt) aiRateBuckets.set(ip, { count: 1, resetAt: now + 60_000 });
+    else if (bucket.count >= 25) return sendHttpJson(res, 429, { ok: false, error: 'Rate limit exceeded' });
+    else bucket.count++;
+
+    const userId = String(req.headers['x-user-id'] || '').trim();
+    const ts = Number(req.headers['x-ts'] || 0);
+    const signature = String(req.headers['x-signature'] || '').trim();
+    const provider = String(req.headers['x-ai-provider'] || 'groq').trim().toLowerCase();
+    const audioMime = String(req.headers['x-audio-mime'] || 'audio/webm').split(';')[0].trim() || 'audio/webm';
+    const apiKey = String(req.headers['x-ai-api-key'] || '').trim() || (provider === 'groq' ? SERVER_AI_API_KEY : '');
+    if (!userId || !ts || !signature) return sendHttpJson(res, 401, { ok: false, error: 'Missing AI auth headers' });
+    if (!isAccessAllowed(userId)) return sendHttpJson(res, 403, { ok: false, error: 'Access denied' });
+    if (!verifyUserSignature(userId, `semcord-ai:${userId}:${ts}`, signature)) return sendHttpJson(res, 403, { ok: false, error: 'Invalid signature' });
+    if (!apiKey) return sendHttpJson(res, 400, { ok: false, error: 'Укажите API-ключ Groq или Gemini в Настройки → ИИ-ассистент' });
+
+    try {
+      const audioBuf = await readRawBody(req, Math.round(2.5 * 1024 * 1024));
+      if (!audioBuf.length) return sendHttpJson(res, 400, { ok: false, error: 'Пустое аудио' });
+
+      if (provider === 'gemini') {
+        const resp = await fetchWithTimeout(
+          'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+            body: JSON.stringify({
+              contents: [
+                {
+                  parts: [
+                    { text: 'Расшифруй это голосовое сообщение дословно на языке говорящего. Верни только текст без комментариев и кавычек.' },
+                    { inline_data: { mime_type: audioMime, data: audioBuf.toString('base64') } },
+                  ],
+                },
+              ],
+            }),
+          },
+          30000
+        );
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) return sendHttpJson(res, resp.status, { ok: false, error: data?.error?.message || `Gemini HTTP ${resp.status}` });
+        const text = String(data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+        return sendHttpJson(res, 200, { ok: true, text });
+      }
+
+      // Groq Whisper large-v3-turbo (ultra-fast free tier!)
+      const ext = audioMime.includes('ogg') ? 'ogg' : audioMime.includes('mp4') ? 'm4a' : 'webm';
+      const fd = new FormData();
+      fd.append('file', new Blob([audioBuf], { type: audioMime }), `voice.${ext}`);
+      fd.append('model', 'whisper-large-v3-turbo');
+      fd.append('language', 'ru');
+      fd.append('response_format', 'json');
+      const resp = await fetchWithTimeout(
+        'https://api.groq.com/openai/v1/audio/transcriptions',
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${apiKey}` },
+          body: fd,
+        },
+        30000
+      );
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) return sendHttpJson(res, resp.status, { ok: false, error: data?.error?.message || `Whisper HTTP ${resp.status}` });
+      return sendHttpJson(res, 200, { ok: true, text: String(data?.text || '').trim() });
+    } catch (err) {
+      return sendHttpJson(res, 502, { ok: false, error: err?.message || 'Transcription error' });
     }
   }
 
@@ -1793,6 +2397,7 @@ wss.on('connection', (ws, req) => {
       const id = buf.subarray(1, VOICE_HEADER_LEN).toString('utf8');
 
       if (magic === DM_VOICE_MAGIC) {
+        if (globalMutedUsers.has(authedUserId)) return;
         const sess = activeDmCalls.get(id);
         if (!sess || (sess.a !== authedUserId && sess.b !== authedUserId)) {
           const now = Date.now();
@@ -1817,7 +2422,9 @@ wss.on('connection', (ws, req) => {
 
       if (magic === ROOM_VOICE_MAGIC) {
         const room = voiceRooms.get(id);
-        if (!room || !room.participants.has(authedUserId)) return;
+        const meP = room?.participants.get(authedUserId);
+        if (!room || !meP) return;
+        if (globalMutedUsers.has(authedUserId) || meP.roomMuted) return;
         serverTraffic.inBytes += buf.length;
         addUsage(authedUserId, 'call', buf.length);
         for (const [peerId, pState] of room.participants.entries()) {
@@ -1921,6 +2528,7 @@ wss.on('connection', (ws, req) => {
         ed25519Pub,
         displayName: String(displayName || prevProf.displayName || 'Пользователь').slice(0, 40),
         avatarColor: String(avatarColor || prevProf.avatarColor || '#5865F2').slice(0, 16),
+        avatarHash: prevProf.avatarHash || '',
         customStatus: String(customStatus ?? prevProf.customStatus ?? '').slice(0, 80),
         lastStatus: safeStatus,
         appVersion: String(msg.appVersion || prevProf.appVersion || '').slice(0, 24),
@@ -1959,6 +2567,9 @@ wss.on('connection', (ws, req) => {
         announcement: latestAnnouncement,
         updateManifest,
         isAdmin: Boolean(adminUserId && userId === adminUserId),
+        isSubAdmin: subAdmins.has(userId),
+        globalMuted: globalMutedUsers.has(userId),
+        avatarHash: profile.avatarHash || '',
         servers: myServers,
         voiceRooms: activeRooms,
         friends: getUserFriends(userId),
@@ -2054,6 +2665,7 @@ wss.on('connection', (ws, req) => {
             customStatus: online?.customStatus ?? prof?.customStatus ?? '',
             displayName: online?.displayName || prof?.displayName || null,
             avatarColor: online?.avatarColor || prof?.avatarColor || null,
+            avatarHash: online?.avatarHash ?? prof?.avatarHash ?? '',
             lastSeenAt: online ? Date.now() : Number(prof?.updatedAt || 0),
           };
         });
@@ -2292,6 +2904,7 @@ wss.on('connection', (ws, req) => {
           to,
           fromName: me?.displayName || 'Контакт',
           fromAvatarColor: me?.avatarColor || '#5865F2',
+          fromAvatarHash: me?.avatarHash || '',
           msgId: String(msg.msgId),
           ciphertext: ct,
           nonce,
@@ -2712,6 +3325,7 @@ wss.on('connection', (ws, req) => {
           from: authedUserId,
           fromName: me?.displayName || 'Участник',
           fromAvatarColor: me?.avatarColor || '#5865F2',
+          fromAvatarHash: me?.avatarHash || '',
           msgId: String(msg.msgId),
           ciphertext: ct,
           nonce,
@@ -2829,8 +3443,11 @@ wss.on('connection', (ws, req) => {
           userId: authedUserId,
           displayName: me.displayName,
           avatarColor: me.avatarColor,
+          avatarHash: me.avatarHash || '',
           muted: Boolean(msg.muted),
           deafened: Boolean(msg.deafened),
+          globalMuted: globalMutedUsers.has(authedUserId),
+          roomMuted: false,
           cameraOn: false,
           screenOn: false,
           joinedAt: Date.now(),
@@ -3032,6 +3649,7 @@ wss.on('connection', (ws, req) => {
 setInterval(() => {
   const now = Date.now();
   refreshDateKeys(now);
+  serverTraffic.monthActiveSec = Number(serverTraffic.monthActiveSec || 0) + 30;
   for (const [uid, items] of offlineQueue.entries()) {
     const fresh = items.filter((it) => now - (it.ts || 0) < QUEUE_TTL_MS);
     if (fresh.length === 0) offlineQueue.delete(uid);
