@@ -8,8 +8,8 @@ import { WebSocketServer } from 'ws';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 7860);
 const REGION = process.env.SEMCORD_REGION || 'EU-Frankfurt';
-const SERVER_VERSION = '1.1.4';
-const SERVER_BUILD = 10;
+const SERVER_VERSION = '1.1.5';
+const SERVER_BUILD = 11;
 const STORE_PATH = process.env.SEMCORD_STORE_PATH || path.join(__dirname, 'data', 'semcord_store.json');
 const MEDIA_DIR = process.env.SEMCORD_MEDIA_DIR || path.join(path.dirname(STORE_PATH), 'media');
 const AVATAR_DIR = process.env.SEMCORD_AVATAR_DIR || path.join(path.dirname(STORE_PATH), 'avatars');
@@ -27,7 +27,7 @@ const MAX_CHANNELS_PER_SERVER = 50;
 const MAX_SERVERS_TOTAL = 1000;
 const MAX_CIPHERTEXT_LEN = 48 * 1024;
 const MAX_RTC_SIGNAL_BYTES = 65536;
-const RECONNECT_GRACE_MS = 25_000;
+const RECONNECT_GRACE_MS = 35_000;
 const RING_GRACE_MS = 20_000;
 const WS_JSON_RATE_PER_MIN = 360;
 const MAX_WS_PER_IP = 40;
@@ -264,6 +264,7 @@ const serverTraffic = { mo: '', outBytes: 0, inBytes: 0, dy: '', dayOut: 0, mont
 const firestoreStats = { dy: '', reads: 0, writes: 0, docSizes: { core: 0, servers: 0, history: 0, media: 0, admin: 0 } };
 let closedMode = false;
 let cameraEnabled = false;
+let remoteControlEnabled = true;
 let latestAnnouncement = null;    // { id, text, level: 'info'|'warning'|'update', at }
 let updateManifest = null;        // { version, build, downloadUrl, sha256, sizeBytes, changelog, forceUpdate, publishedAt }
 let adminUserId = ADMIN_USER_ID_ENV;
@@ -859,6 +860,7 @@ function exportSnapshot() {
       adminUserId,
       closedMode,
       cameraEnabled,
+      remoteControlEnabled,
       latestAnnouncement,
       updateManifest,
       bannedUsers: Object.fromEntries(bannedUsers),
@@ -906,6 +908,7 @@ function applySnapshot(snap) {
     }
     closedMode = Boolean(snap.admin.closedMode);
     cameraEnabled = Boolean(snap.admin.cameraEnabled);
+    remoteControlEnabled = snap.admin.remoteControlEnabled !== undefined ? Boolean(snap.admin.remoteControlEnabled) : true;
     latestAnnouncement = snap.admin.latestAnnouncement || null;
     const rawUpd = snap.admin.updateManifest || null;
     updateManifest = rawUpd && rawUpd.version && rawUpd.downloadUrl ? rawUpd : null;
@@ -1570,6 +1573,7 @@ function buildAdminStats(role = 'owner') {
       cloudStoreOk,
       closedMode,
       cameraEnabled,
+      remoteControlEnabled,
       latestAnnouncement,
       updateManifest,
       pingSchedule: {
@@ -1806,6 +1810,7 @@ const server = http.createServer(async (req, res) => {
       supportsMedia: true,
       supportsAdmin: PASSWORD_PRESENT,
       cameraEnabled,
+      remoteControlEnabled,
       latestVersion: updateManifest?.version || SERVER_VERSION,
       cloudStoreOk,
       onlineUsers: clients.size,
@@ -2345,7 +2350,24 @@ const server = http.createServer(async (req, res) => {
             }
           }
         }
-        broadcastGlobal({ type: 'server_config', cameraEnabled });
+        broadcastGlobal({ type: 'server_config', cameraEnabled, remoteControlEnabled });
+        saveLocalStore();
+        scheduleSave();
+      } else if (action === 'set_remote_control_enabled') {
+        remoteControlEnabled = Boolean(body.enabled);
+        if (!remoteControlEnabled) {
+          for (const room of voiceRooms.values()) {
+            let changed = false;
+            for (const p of room.participants.values()) {
+              if (p.remoteControlAllowed) { p.remoteControlAllowed = false; changed = true; }
+            }
+            if (changed) {
+              room.updatedAt = Date.now();
+              broadcastToServer(room.serverId, { type: 'voice_room_state', room: serializeVoiceRoom(room) });
+            }
+          }
+        }
+        broadcastGlobal({ type: 'server_config', cameraEnabled, remoteControlEnabled });
         saveLocalStore();
         scheduleSave();
       } else if (action === 'approve' && targetId) { approvedUsers.add(targetId); pendingDevices.delete(targetId); saveLocalStore(); scheduleSave(); }
@@ -2467,7 +2489,7 @@ const server = http.createServer(async (req, res) => {
       const rawTemp = typeof body.temperature === 'number' && Number.isFinite(body.temperature) ? body.temperature : 0.7;
       const messages = Array.isArray(body.messages) ? body.messages.slice(0, 12) : [];
       const model = String(body.model || '').slice(0, 80);
-      const maxTokens = Math.min(Math.max(Number(body.max_tokens || 600), 64), 1200);
+      const maxTokens = Math.min(Math.max(Number(body.max_tokens || 600), 64), 2048);
       const temperature = Math.max(0, Math.min(2, rawTemp));
 
       if (targetUrl.hostname === 'api.anthropic.com') {
@@ -2705,7 +2727,8 @@ const wss = new WebSocketServer({
 
 wss.on('connection', (ws, req) => {
   ws.isAlive = true;
-  ws.on('pong', () => { ws.isAlive = true; });
+  ws.missedPongs = 0;
+  ws.on('pong', () => { ws.isAlive = true; ws.missedPongs = 0; });
   if (req.socket) {
     req.socket.setNoDelay(true);
     req.socket.setKeepAlive(true, 15000);
@@ -2731,6 +2754,8 @@ wss.on('connection', (ws, req) => {
   }, 15_000);
 
   ws.on('message', (data, isBinary) => {
+    ws.isAlive = true;
+    ws.missedPongs = 0;
     // --- Binary Fast-Path: 0xA1 (DM 1:1) & 0xA2 (Voice Room) ---
     if (isBinary) {
       if (!authedUserId) return;
@@ -2909,6 +2934,7 @@ wss.on('connection', (ws, req) => {
         supportsMedia: true,
         supportsAdmin: PASSWORD_PRESENT,
         cameraEnabled,
+        remoteControlEnabled,
         announcement: latestAnnouncement,
         updateManifest: updateManifest && updateManifest.version && updateManifest.downloadUrl ? updateManifest : null,
         isAdmin: Boolean(adminUserId && userId === adminUserId),
@@ -3847,6 +3873,7 @@ wss.on('connection', (ws, req) => {
         if (msg.deafened !== undefined) p.deafened = Boolean(msg.deafened);
         if (msg.cameraOn !== undefined) p.cameraOn = cameraEnabled ? Boolean(msg.cameraOn) : false;
         if (msg.screenOn !== undefined) p.screenOn = Boolean(msg.screenOn);
+        if (msg.remoteControlAllowed !== undefined) p.remoteControlAllowed = remoteControlEnabled ? Boolean(msg.remoteControlAllowed) : false;
         if (typeof msg.screenLabel === 'string') p.screenLabel = msg.screenLabel.slice(0, 48);
         room.updatedAt = Date.now();
         broadcastToServer(room.serverId, { type: 'voice_room_state', room: serializeVoiceRoom(room) });
@@ -4070,11 +4097,16 @@ setInterval(() => {
 
 setInterval(() => {
   for (const ws of wss.clients) {
-    if (ws.isAlive === false) { ws.terminate(); continue; }
+    if (ws.isAlive === false) {
+      ws.missedPongs = (ws.missedPongs || 0) + 1;
+      if (ws.missedPongs >= 2) { ws.terminate(); continue; }
+    } else {
+      ws.missedPongs = 0;
+    }
     ws.isAlive = false;
     try { ws.ping(); } catch {}
   }
-}, 20_000);
+}, 30_000);
 
 async function flushAndExit() {
   if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }

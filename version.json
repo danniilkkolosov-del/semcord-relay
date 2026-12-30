@@ -1,8 +1,8 @@
 {
-    "version":  "1.1.4",
-    "build":  10,
-    "sha256":  "773079e110307ce20bbe4bb9e71a35598769c4f0351232e7fff7b0a1d47191e0",
-    "sizeBytes":  68187716,
-    "downloadUrl":  "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.1.4/SemCord-Setup-1.1.4.exe",
-    "changelog":  "Автоопределение любого ИИ-ключа и модели через сервер в ЕС (без VPN в РФ), исправлено живое переключение шумоподавления в тесте микрофона и маршрутизация выбранных устройств ввода/вывода (включая самопрослушку, звуки и демку экрана)."
+    "version":  "1.1.5",
+    "build":  11,
+    "sha256":  "0b522e77907324e967d23ffff3e415ad6de48b391fc41ede034c3f8bcbb15e73",
+    "sizeBytes":  68195990,
+    "downloadUrl":  "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.1.5/SemCord-Setup-1.1.5.exe",
+    "changelog":  "Исправлен повторный вызов в ЛС, обрезка и английский язык в ИИ-стиле, мгновенное обновление аватарок, чёрный экран и 2-сторонняя демка (ICE buffer + Perfect Negotiation + autoplay), случайное отключение микрофона/звука (Ctrl+Shift+D) и вылеты из ГС. Добавлено P2P-управление экраном (AnyDesk) с переключателем в админ-панели."
 }
