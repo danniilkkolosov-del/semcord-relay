@@ -8,8 +8,8 @@ import { WebSocketServer } from 'ws';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 7860);
 const REGION = process.env.SEMCORD_REGION || 'EU-Frankfurt';
-const SERVER_VERSION = '1.1.6';
-const SERVER_BUILD = 12;
+const SERVER_VERSION = '1.1.7';
+const SERVER_BUILD = 13;
 const STORE_PATH = process.env.SEMCORD_STORE_PATH || path.join(__dirname, 'data', 'semcord_store.json');
 const MEDIA_DIR = process.env.SEMCORD_MEDIA_DIR || path.join(path.dirname(STORE_PATH), 'media');
 const AVATAR_DIR = process.env.SEMCORD_AVATAR_DIR || path.join(path.dirname(STORE_PATH), 'avatars');
@@ -69,6 +69,32 @@ const RENDER_MONTHLY_LIMIT_BYTES = 100 * 1024 * 1024 * 1024;
 const SERVER_AI_API_KEY = String(process.env.GROQ_API_KEY || process.env.DEFAULT_AI_API_KEY || '').trim();
 const PUBLIC_SELF_URL = String(process.env.RENDER_EXTERNAL_URL || '').trim().replace(/\/+$/, '');
 const SELF_PING_INTERVAL_MS = 10 * 60 * 1000;
+
+const parseTurnUrls = (raw) =>
+  String(raw || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => /^turns?:/.test(s));
+
+const EXPRESS_TURN_URLS = parseTurnUrls(process.env.EXPRESS_TURN_URLS);
+const EXPRESS_TURN_USERNAME = String(process.env.EXPRESS_TURN_USERNAME || '').trim();
+const EXPRESS_TURN_CREDENTIAL = String(process.env.EXPRESS_TURN_CREDENTIAL || '').trim();
+
+const GENERIC_TURN_URLS = parseTurnUrls(process.env.TURN_URLS);
+const GENERIC_TURN_USERNAME = String(process.env.TURN_USERNAME || '').trim();
+const GENERIC_TURN_CREDENTIAL = String(process.env.TURN_CREDENTIAL || '').trim();
+
+const METERED_APP_DOMAIN = String(process.env.METERED_APP_DOMAIN || '')
+  .trim()
+  .replace(/^https?:\/\//i, '')
+  .replace(/\/.*$/, '');
+const METERED_API_KEY = String(process.env.METERED_API_KEY || '').trim();
+const DEFAULT_STUN_ICE = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun.cloudflare.com:3478' },
+];
+const TURN_CACHE_TTL_MS = 10 * 60 * 1000;
+const TURN_CACHE_STALE_MS = 60 * 60 * 1000;
 
 const ALLOWED_AI_HOSTS = new Set([
   'api.groq.com',
@@ -236,6 +262,8 @@ const aiRateBuckets = new Map();
 const lookupRateBuckets = new Map();
 const avatarRateBuckets = new Map();
 const profileRateBuckets = new Map();
+const turnRateBuckets = new Map();
+const meteredTurnCache = { servers: [], fetchedAt: 0 };
 const USER_ID_RE = /^[a-f0-9]{16}$/;
 const ALLOWED_AUDIO_MIMES = new Set(['audio/webm', 'audio/ogg', 'audio/mp4', 'audio/mpeg', 'audio/wav', 'audio/flac', 'audio/x-m4a']);
 const SHA256_RE = /^[a-f0-9]{64}$/;
@@ -1798,6 +1826,77 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+function isTurnConfigured() {
+  const hasExpress = Boolean(EXPRESS_TURN_URLS.length && EXPRESS_TURN_USERNAME && EXPRESS_TURN_CREDENTIAL);
+  const hasGeneric = Boolean(GENERIC_TURN_URLS.length && GENERIC_TURN_USERNAME && GENERIC_TURN_CREDENTIAL);
+  const hasMetered = Boolean(METERED_APP_DOMAIN && METERED_API_KEY);
+  return hasExpress || hasGeneric || hasMetered;
+}
+
+function hasTurnUrl(entry) {
+  const urls = Array.isArray(entry?.urls) ? entry.urls : typeof entry?.urls === 'string' ? [entry.urls] : [];
+  return urls.some((u) => /^turns?:/.test(String(u || '').trim()));
+}
+
+async function fetchMeteredTurnServers() {
+  if (!METERED_APP_DOMAIN || !METERED_API_KEY) return [];
+  const now = Date.now();
+  if (meteredTurnCache.servers.length && now - meteredTurnCache.fetchedAt < TURN_CACHE_TTL_MS) {
+    return meteredTurnCache.servers;
+  }
+  try {
+    const url = `https://${METERED_APP_DOMAIN}/api/v1/turn/credentials?apiKey=${encodeURIComponent(METERED_API_KEY)}`;
+    const resp = await fetchWithTimeout(url, { method: 'GET' }, 5000);
+    if (!resp.ok) throw new Error(`Metered HTTP ${resp.status}`);
+    const data = await resp.json();
+    if (!Array.isArray(data)) throw new Error('Invalid Metered response');
+    const filtered = data
+      .filter((item) => item && typeof item === 'object' && hasTurnUrl(item))
+      .map((item) => {
+        const urls = Array.isArray(item.urls)
+          ? item.urls.map((u) => String(u || '').trim()).filter(Boolean)
+          : String(item.urls || '').trim();
+        const out = { urls };
+        if (typeof item.username === 'string' && item.username) out.username = item.username;
+        if (typeof item.credential === 'string' && item.credential) out.credential = item.credential;
+        return out;
+      });
+    if (filtered.length) {
+      meteredTurnCache.servers = filtered;
+      meteredTurnCache.fetchedAt = now;
+    }
+    return filtered;
+  } catch (err) {
+    console.warn('[TURN] Metered fetch failed:', err?.message);
+    if (meteredTurnCache.servers.length && now - meteredTurnCache.fetchedAt < TURN_CACHE_STALE_MS) {
+      return meteredTurnCache.servers;
+    }
+    return [];
+  }
+}
+
+async function buildIceServers() {
+  const iceServers = DEFAULT_STUN_ICE.map((s) => ({ ...s }));
+  if (EXPRESS_TURN_URLS.length && EXPRESS_TURN_USERNAME && EXPRESS_TURN_CREDENTIAL) {
+    iceServers.push({
+      urls: EXPRESS_TURN_URLS,
+      username: EXPRESS_TURN_USERNAME,
+      credential: EXPRESS_TURN_CREDENTIAL,
+    });
+  }
+  if (GENERIC_TURN_URLS.length && GENERIC_TURN_USERNAME && GENERIC_TURN_CREDENTIAL) {
+    iceServers.push({
+      urls: GENERIC_TURN_URLS,
+      username: GENERIC_TURN_USERNAME,
+      credential: GENERIC_TURN_CREDENTIAL,
+    });
+  }
+  const metered = await fetchMeteredTurnServers();
+  if (metered.length) iceServers.push(...metered);
+  const hasTurn = iceServers.some(hasTurnUrl);
+  return { iceServers, hasTurn };
+}
+
   if (req.method === 'GET' && (pathname === '/health' || pathname === '/api/probe')) {
     return sendHttpJson(res, 200, {
       ok: true,
@@ -1811,6 +1910,7 @@ const server = http.createServer(async (req, res) => {
       supportsAdmin: PASSWORD_PRESENT,
       cameraEnabled,
       remoteControlEnabled,
+      hasTurn: isTurnConfigured(),
       latestVersion: updateManifest?.version || SERVER_VERSION,
       cloudStoreOk,
       onlineUsers: clients.size,
@@ -2453,6 +2553,41 @@ const server = http.createServer(async (req, res) => {
     } catch (err) {
       return sendHttpJson(res, 400, { ok: false, error: err?.message || 'Bad request' });
     }
+  }
+
+  // --- Signed TURN Credentials (zero secrets in client .exe) ---
+  if ((req.method === 'GET' || req.method === 'POST') && pathname === '/api/turn-credentials') {
+    const ip = getClientIp(req) || 'unknown';
+    const now = Date.now();
+    const bucket = turnRateBuckets.get(ip);
+    if (!bucket || now > bucket.resetAt) turnRateBuckets.set(ip, { count: 1, resetAt: now + 60_000 });
+    else if (bucket.count >= 20) return sendHttpJson(res, 429, { ok: false, error: 'Rate limit exceeded' });
+    else bucket.count++;
+
+    const userId = String(req.headers['x-user-id'] || '').trim();
+    const ts = Number(req.headers['x-ts'] || 0);
+    const signature = String(req.headers['x-signature'] || '').trim();
+    if (!userId || !ts || !signature) return sendHttpJson(res, 401, { ok: false, error: 'Missing TURN auth headers' });
+    if (!isAccessAllowed(userId)) return sendHttpJson(res, 403, { ok: false, error: 'Access denied' });
+    if (Math.abs(Date.now() - ts) > 5 * 60 * 1000) return sendHttpJson(res, 400, { ok: false, error: 'Timestamp expired' });
+    if (!verifyUserSignature(userId, `semcord-turn:${userId}:${ts}`, signature)) {
+      return sendHttpJson(res, 403, { ok: false, error: 'Invalid signature' });
+    }
+
+    const { iceServers, hasTurn } = await buildIceServers();
+    const body = JSON.stringify({ ok: true, iceServers, hasTurn, ttlSec: 600 });
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+      'X-Frame-Options': 'DENY',
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type, X-User-Id, X-Ts, X-Signature, X-Admin-Token, X-AI-Api-Key, X-AI-Provider, X-Audio-Mime, X-Media-Id, X-Server-Id, X-To-Peer, X-Dm-Voice',
+    });
+    res.end(body);
+    return;
   }
 
   // --- AI Proxy ---

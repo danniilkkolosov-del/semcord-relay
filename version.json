@@ -1,8 +1,8 @@
 {
-    "version":  "1.1.6",
-    "build":  12,
-    "sha256":  "e145ea389ccdd4736ef9fb26f2443f7eb0871ae4ec664de8658f4229f3f33386",
-    "sizeBytes":  68196258,
-    "downloadUrl":  "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.1.6/SemCord-Setup-1.1.6.exe",
-    "changelog":  "Критическое исправление демонстрации экрана и удалённого управления: убрана поломка SDP (b=AS до c=IN), убран сломанный preferVp8Codec, добавлена строгая очередь сигналов WebRTC, убран двойной negotiate() и скрыт собственный предпросмотр экрана по умолчанию (убирает эффект зеркала и шлейф курсора)."
+    "version":  "1.1.7",
+    "build":  13,
+    "sha256":  "dd4d5a71478a1c1773ecd0dcc62b509f32c71e79a77fe5669ed56a11a63d8c28",
+    "sizeBytes":  68196357,
+    "downloadUrl":  "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.1.7/SemCord-Setup-1.1.7.exe",
+    "changelog":  "TURN-резерв (ExpressTURN/Metered) для демки и удалённого управления через NAT, статусы P2P/TURN, фикс наложения слайдера громкости"
 }
