@@ -8,8 +8,8 @@ import { WebSocketServer } from 'ws';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 7860);
 const REGION = process.env.SEMCORD_REGION || 'EU-Frankfurt';
-const SERVER_VERSION = '1.1.2';
-const SERVER_BUILD = 7;
+const SERVER_VERSION = '1.1.3';
+const SERVER_BUILD = 9;
 const STORE_PATH = process.env.SEMCORD_STORE_PATH || path.join(__dirname, 'data', 'semcord_store.json');
 const MEDIA_DIR = process.env.SEMCORD_MEDIA_DIR || path.join(path.dirname(STORE_PATH), 'media');
 const AVATAR_DIR = process.env.SEMCORD_AVATAR_DIR || path.join(path.dirname(STORE_PATH), 'avatars');
@@ -791,7 +791,8 @@ function applySnapshot(snap) {
     closedMode = Boolean(snap.admin.closedMode);
     cameraEnabled = Boolean(snap.admin.cameraEnabled);
     latestAnnouncement = snap.admin.latestAnnouncement || null;
-    updateManifest = snap.admin.updateManifest || null;
+    const rawUpd = snap.admin.updateManifest || null;
+    updateManifest = rawUpd && rawUpd.version && rawUpd.downloadUrl ? rawUpd : null;
     loadMap(bannedUsers, snap.admin.bannedUsers);
     loadMap(deletedUsers, snap.admin.deletedUsers);
     loadMap(subAdmins, snap.admin.subAdmins);
@@ -1699,7 +1700,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'GET' && pathname === '/api/version.json') {
-    if (updateManifest && updateManifest.version) {
+    if (updateManifest && updateManifest.version && updateManifest.downloadUrl) {
       return sendHttpJson(res, 200, updateManifest);
     }
     return sendHttpJson(res, 200, {
@@ -2273,7 +2274,7 @@ const server = http.createServer(async (req, res) => {
         const build = Math.max(1, Math.floor(Number(body.build || 1)));
         const downloadUrl = String(body.downloadUrl || '').trim().slice(0, 500);
         const sha256 = String(body.sha256 || '').trim().toLowerCase().slice(0, 64);
-        if (!ver) {
+        if (!ver || !downloadUrl) {
           return sendHttpJson(res, 400, { ok: false, error: 'Укажите версию и HTTPS-ссылку на .exe' });
         }
         if (downloadUrl) {
@@ -2300,6 +2301,11 @@ const server = http.createServer(async (req, res) => {
           publishedAt: Date.now(),
         };
         broadcastGlobal({ type: 'update_available', manifest: updateManifest });
+        saveLocalStore();
+        scheduleSave();
+      } else if (action === 'clear_update_manifest') {
+        updateManifest = null;
+        broadcastGlobal({ type: 'update_available', cleared: true, manifest: null });
         saveLocalStore();
         scheduleSave();
       } else {
@@ -2674,7 +2680,7 @@ wss.on('connection', (ws, req) => {
         supportsAdmin: PASSWORD_PRESENT,
         cameraEnabled,
         announcement: latestAnnouncement,
-        updateManifest,
+        updateManifest: updateManifest && updateManifest.version && updateManifest.downloadUrl ? updateManifest : null,
         isAdmin: Boolean(adminUserId && userId === adminUserId),
         isSubAdmin: subAdmins.has(userId),
         globalMuted: globalMutedUsers.has(userId),
