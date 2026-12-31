@@ -1,8 +1,8 @@
 {
-    "version":  "1.1.8",
-    "build":  14,
-    "sha256":  "17a9a7cf646ea7eb2fe74f531b6fd182a3b3355ade514d35908bc9374c4bb17e",
-    "sizeBytes":  68198533,
-    "downloadUrl":  "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.1.8/SemCord-Setup-1.1.8.exe",
-    "changelog":  "Удалённое управление v2: DPI-синхронизация курсора 1:1, быстрый DataChannel и C# RunLoop, полный экран с верхней шторкой и блокировкой клавиатуры (F8)"
+    "version":  "1.1.9",
+    "build":  15,
+    "sha256":  "4d50a366e44e50310c1825d4d4a9ed02e34b64c322d2fc9676c7ce8e436581d3",
+    "sizeBytes":  68199920,
+    "downloadUrl":  "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.1.9/SemCord-Setup-1.1.9.exe",
+    "changelog":  "P2P 1080p 60/120 fps (6/12 Мбит/с) с автоограничением до 30 fps на TURN, приоритет видеопотока, бейдж P2P/TURN у стримера, мышь 125 Гц и резервный Cloudflare Worker"
 }
