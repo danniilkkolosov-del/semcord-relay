@@ -1,8 +1,8 @@
 {
-    "version":  "1.1.9",
-    "build":  15,
-    "sha256":  "4d50a366e44e50310c1825d4d4a9ed02e34b64c322d2fc9676c7ce8e436581d3",
-    "sizeBytes":  68199920,
-    "downloadUrl":  "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.1.9/SemCord-Setup-1.1.9.exe",
-    "changelog":  "P2P 1080p 60/120 fps (6/12 Мбит/с) с автоограничением до 30 fps на TURN, приоритет видеопотока, бейдж P2P/TURN у стримера, мышь 125 Гц и резервный Cloudflare Worker"
+    "version":  "1.1.10",
+    "build":  16,
+    "sha256":  "ffa00116671e8741780e2edc0b5d710b7263d918ce0689c00fc0efb912e0c166",
+    "sizeBytes":  68202477,
+    "downloadUrl":  "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.1.10/SemCord-Setup-1.1.10.exe",
+    "changelog":  "0 ₽ оптимизации задержки (аппаратный H.264, бинарная мышь 9 байт / 250 Гц, живой fps/кодек/мс в шторке) и перехват Win / Win+D / Alt+Tab через Win32 WH_KEYBOARD_LL при блокировке клавиатуры"
 }
