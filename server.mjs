@@ -8,7 +8,7 @@ import { WebSocketServer } from 'ws';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 7860);
 const REGION = process.env.SEMCORD_REGION || 'EU-Frankfurt';
-const SERVER_VERSION = '1.1.13';
+const SERVER_VERSION = '1.1.14';
 const SERVER_BUILD = 16;
 const STORE_PATH = process.env.SEMCORD_STORE_PATH || path.join(__dirname, 'data', 'semcord_store.json');
 const MEDIA_DIR = process.env.SEMCORD_MEDIA_DIR || path.join(path.dirname(STORE_PATH), 'media');
@@ -2978,6 +2978,212 @@ async function buildIceServers() {
       });
     } catch (err) {
       return sendHttpJson(res, 502, { ok: false, error: err?.message || 'Transcription error' });
+    }
+  }
+
+  // --- AI Text-to-Speech Proxy (ElevenLabs / OpenAI / Yandex / Fish / Groq, VPN-free via EU) ---
+  if (req.method === 'POST' && pathname === '/api/ai-tts') {
+    const ip = getClientIp(req) || 'unknown';
+    const now = Date.now();
+    const bucket = aiRateBuckets.get(ip);
+    if (!bucket || now > bucket.resetAt) aiRateBuckets.set(ip, { count: 1, resetAt: now + 60_000 });
+    else if (bucket.count >= 45) return sendHttpJson(res, 429, { ok: false, error: 'Rate limit exceeded' });
+    else bucket.count++;
+
+    const userId = String(req.headers['x-user-id'] || '').trim();
+    const ts = Number(req.headers['x-ts'] || 0);
+    const signature = String(req.headers['x-signature'] || '').trim();
+    const apiKey = String(req.headers['x-ai-api-key'] || '').trim();
+    if (!userId || !ts || !signature) return sendHttpJson(res, 401, { ok: false, error: 'Missing AI auth headers' });
+    if (!isAccessAllowed(userId)) return sendHttpJson(res, 403, { ok: false, error: 'Access denied' });
+    if (Math.abs(Date.now() - ts) > 5 * 60 * 1000) return sendHttpJson(res, 400, { ok: false, error: 'Timestamp expired' });
+    if (!verifyUserSignature(userId, `semcord-ai:${userId}:${ts}`, signature)) return sendHttpJson(res, 403, { ok: false, error: 'Invalid signature' });
+    if (!apiKey) return sendHttpJson(res, 400, { ok: false, error: 'Укажите TTS API-ключ в Настройки → ИИ → Голосовой бот' });
+
+    try {
+      const body = await readJsonBody(req, 64 * 1024);
+      const provider = String(body.provider || 'elevenlabs').trim().toLowerCase();
+      const text = String(body.text || '').replace(/\s+/g, ' ').trim().slice(0, 600);
+      const voiceId = String(body.voiceId || '').trim().slice(0, 120);
+      const model = String(body.model || '').trim().slice(0, 80);
+      const speedRaw = Number(body.speed);
+      const speed = Number.isFinite(speedRaw) ? Math.max(0.5, Math.min(2.0, speedRaw)) : 1.0;
+      if (!text) return sendHttpJson(res, 400, { ok: false, error: 'Пустой текст для озвучки' });
+
+      let resp;
+      let mime = 'audio/mpeg';
+      if (provider === 'elevenlabs') {
+        const cleanVoice = (voiceId || 'EXAVITQu4vr4xnSDxMaL').replace(/[^a-zA-Z0-9_-]/g, '');
+        if (!cleanVoice) return sendHttpJson(res, 400, { ok: false, error: 'Некорректный Voice ID для ElevenLabs' });
+        resp = await fetchWithTimeout(
+          `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(cleanVoice)}?output_format=mp3_22050_32`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Accept: 'audio/mpeg',
+              'xi-api-key': apiKey,
+            },
+            body: JSON.stringify({
+              text,
+              model_id: model || 'eleven_multilingual_v2',
+              voice_settings: { stability: 0.5, similarity_boost: 0.75, speed },
+            }),
+          },
+          25000
+        );
+        mime = 'audio/mpeg';
+      } else if (provider === 'openai') {
+        resp = await fetchWithTimeout(
+          'https://api.openai.com/v1/audio/speech',
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${apiKey}`,
+            },
+            body: JSON.stringify({
+              model: model || 'gpt-4o-mini-tts',
+              voice: voiceId || 'nova',
+              input: text,
+              response_format: 'mp3',
+              speed,
+            }),
+          },
+          25000
+        );
+        mime = 'audio/mpeg';
+      } else if (provider === 'groq') {
+        resp = await fetchWithTimeout(
+          'https://api.groq.com/openai/v1/audio/speech',
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${apiKey}`,
+            },
+            body: JSON.stringify({
+              model: model || 'canopylabs/orpheus-v1-english',
+              voice: voiceId || 'tara',
+              input: text,
+              response_format: 'wav',
+            }),
+          },
+          25000
+        );
+        mime = 'audio/wav';
+      } else if (provider === 'yandex') {
+        const params = new URLSearchParams();
+        params.set('text', text);
+        params.set('lang', 'ru-RU');
+        params.set('voice', voiceId || 'alena');
+        params.set('format', 'mp3');
+        params.set('speed', String(speed));
+        resp = await fetchWithTimeout(
+          'https://tts.api.cloud.yandex.net/speech/v1/tts:synthesize',
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/x-www-form-urlencoded',
+              Authorization: `Api-Key ${apiKey}`,
+            },
+            body: params.toString(),
+          },
+          25000
+        );
+        mime = 'audio/mpeg';
+      } else if (provider === 'fish') {
+        const payload = { text, format: 'mp3', mp3_bitrate: 64 };
+        if (voiceId) payload.reference_id = voiceId;
+        resp = await fetchWithTimeout(
+          'https://api.fish.audio/v1/tts',
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${apiKey}`,
+            },
+            body: JSON.stringify(payload),
+          },
+          25000
+        );
+        mime = 'audio/mpeg';
+      } else {
+        return sendHttpJson(res, 400, { ok: false, error: `Неподдерживаемый TTS-провайдер: ${provider}` });
+      }
+
+      if (!resp.ok) {
+        const errText = await resp.text().catch(() => '');
+        let errMsg = `TTS HTTP ${resp.status}`;
+        try {
+          const ej = JSON.parse(errText);
+          errMsg = ej?.detail?.message || ej?.detail || ej?.error?.message || ej?.message || errMsg;
+        } catch {
+          if (errText) errMsg = errText.slice(0, 180);
+        }
+        return sendHttpJson(res, resp.status, { ok: false, error: String(errMsg).slice(0, 220) });
+      }
+
+      const audioBuf = Buffer.from(await resp.arrayBuffer());
+      if (!audioBuf.length || audioBuf.length > 2.5 * 1024 * 1024) {
+        return sendHttpJson(res, 502, { ok: false, error: 'Некорректный размер аудио от TTS API' });
+      }
+      const respMime = (resp.headers.get('content-type') || mime).split(';')[0].trim();
+      return sendHttpJson(res, 200, {
+        ok: true,
+        audioB64: audioBuf.toString('base64'),
+        mime: respMime || mime,
+        provider,
+      });
+    } catch (err) {
+      return sendHttpJson(res, 502, { ok: false, error: err?.message || 'TTS proxy error' });
+    }
+  }
+
+  // --- AI TTS Voices Discovery (ElevenLabs live list + built-in presets) ---
+  if (req.method === 'POST' && pathname === '/api/ai-tts-voices') {
+    const ip = getClientIp(req) || 'unknown';
+    const now = Date.now();
+    const bucket = aiRateBuckets.get(ip);
+    if (!bucket || now > bucket.resetAt) aiRateBuckets.set(ip, { count: 1, resetAt: now + 60_000 });
+    else if (bucket.count >= 45) return sendHttpJson(res, 429, { ok: false, error: 'Rate limit exceeded' });
+    else bucket.count++;
+
+    const userId = String(req.headers['x-user-id'] || '').trim();
+    const ts = Number(req.headers['x-ts'] || 0);
+    const signature = String(req.headers['x-signature'] || '').trim();
+    const apiKey = String(req.headers['x-ai-api-key'] || '').trim();
+    if (!userId || !ts || !signature) return sendHttpJson(res, 401, { ok: false, error: 'Missing AI auth headers' });
+    if (!isAccessAllowed(userId)) return sendHttpJson(res, 403, { ok: false, error: 'Access denied' });
+    if (Math.abs(Date.now() - ts) > 5 * 60 * 1000) return sendHttpJson(res, 400, { ok: false, error: 'Timestamp expired' });
+    if (!verifyUserSignature(userId, `semcord-ai:${userId}:${ts}`, signature)) return sendHttpJson(res, 403, { ok: false, error: 'Invalid signature' });
+
+    try {
+      const body = await readJsonBody(req, 16 * 1024);
+      const provider = String(body.provider || 'elevenlabs').trim().toLowerCase();
+      if (provider === 'elevenlabs') {
+        if (!apiKey) return sendHttpJson(res, 400, { ok: false, error: 'Укажите ключ ElevenLabs' });
+        const resp = await fetchWithTimeout(
+          'https://api.elevenlabs.io/v1/voices',
+          { method: 'GET', headers: { 'xi-api-key': apiKey } },
+          15000
+        );
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          return sendHttpJson(res, resp.status, { ok: false, error: data?.detail?.message || `ElevenLabs HTTP ${resp.status}` });
+        }
+        const voices = Array.isArray(data?.voices)
+          ? data.voices.slice(0, 60).map((v) => ({
+              id: String(v.voice_id || ''),
+              name: String(v.name || v.voice_id || ''),
+              category: String(v.category || ''),
+            })).filter((v) => v.id)
+          : [];
+        return sendHttpJson(res, 200, { ok: true, voices });
+      }
+      return sendHttpJson(res, 200, { ok: true, voices: [] });
+    } catch (err) {
+      return sendHttpJson(res, 502, { ok: false, error: err?.message || 'TTS voices error' });
     }
   }
 

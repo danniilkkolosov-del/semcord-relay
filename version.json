@@ -1,8 +1,9 @@
 {
-  "version": "1.1.13",
-  "build": 19,
-  "sha256": "16233365e0dd493da630176b3e9f1254c6011f71aa27cc45c3f3ca0c743a99c9",
-  "sizeBytes": 68223371,
-  "downloadUrl": "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.1.13/SemCord-Setup-1.1.13.exe",
-  "changelog": "Исправлена кнопка голосового ИИ-бота в ГС-каналах (поповер больше не улетает за экран); в управлении экраном по умолчанию сразу включён захват клавиатуры и виден свой курсор; ИИ в чате и голосе держит контекст с экономией токенов, строго следует выбранному стилю и адаптирует длину ответа по ситуации; Gemini AQ. ключи и gemini-3.5-flash-lite работают из коробки; в Джарвисе добавлен понятный статус работы и живой индикатор микрофона."
+  "version": "1.1.14",
+  "build": 20,
+  "downloadUrl": "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.1.14/SemCord-Setup-1.1.14.exe",
+  "sha256": "11a849c7654bd128ffbcb87bcb6f72d586cd9eaacb6ba793bd3bc4b72112c2d2",
+  "sizeBytes": 68230615,
+  "changelog": "Голосовой ИИ-бот: выбор системного голоса Windows или API-ключа TTS (ElevenLabs/OpenAI/Yandex/Fish/Groq без VPN через EU), умный фильтр шорохов с коммитом через 3 сек без речи, стабильный Push-to-Talk без мерцания с поддержкой боковых кнопок мыши (Mouse4/Mouse5). Новая вкладка «Горячие клавиши» в настройках с галкой включения и свободной перенастройкой любых клавиш и кнопок мыши.",
+  "publishedAt": "2027-01-01T06:36:00Z"
 }
