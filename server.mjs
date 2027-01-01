@@ -116,7 +116,7 @@ const AI_DETECT_PROVIDERS = [
     modelsUrl: 'https://api.groq.com/openai/v1/models',
     chatUrl: 'https://api.groq.com/openai/v1/chat/completions',
     defaultModel: 'llama-3.3-70b-versatile',
-    preferred: ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant', 'qwen/qwen3-32b', 'gemma2-9b-it'],
+    preferred: ['llama-3.3-70b-versatile', 'qwen/qwen3.8-27b', 'openai/gpt-oss-120b', 'openai/gpt-oss-20b', 'llama-3.1-8b-instant', 'qwen/qwen3-32b', 'gemma2-9b-it'],
   },
   {
     id: 'gemini',
@@ -197,7 +197,7 @@ function guessProviderOrder(apiKey) {
   const find = (id) => AI_DETECT_PROVIDERS.find((p) => p.id === id);
   const first = [];
   if (k.startsWith('gsk_')) first.push(find('groq'));
-  else if (k.startsWith('AIza')) first.push(find('gemini'));
+  else if (k.startsWith('AIza') || k.startsWith('AQ.')) first.push(find('gemini'));
   else if (k.startsWith('sk-or-')) first.push(find('openrouter'));
   else if (k.startsWith('sk-ant-')) first.push(find('anthropic'));
   else if (k.startsWith('csk-')) first.push(find('cerebras'));
@@ -210,7 +210,7 @@ function guessProviderOrder(apiKey) {
 }
 
 function pickChatModels(provider, rawList) {
-  const badRe = /whisper|embed|tts|audio|image|imagen|veo|moderation|dall-e|babbage|davinci|realtime|transcribe|rerank|guard|sora/i;
+  const badRe = /whisper|embed|tts|orpheus|audio|image|imagen|veo|moderation|dall-e|babbage|davinci|realtime|transcribe|rerank|guard|sora|nano-banana/i;
   const ids = rawList
     .map((m) => String(m?.id || m?.name || '').replace(/^models\//, '').trim())
     .filter((id) => id && !badRe.test(id));
@@ -2626,6 +2626,75 @@ async function buildIceServers() {
       const model = String(body.model || '').slice(0, 80);
       const maxTokens = Math.min(Math.max(Number(body.max_tokens || 600), 64), 2048);
       const temperature = Math.max(0, Math.min(2, rawTemp));
+
+      if (targetUrl.hostname === 'generativelanguage.googleapis.com') {
+        const cleanModel = (model || 'gemini-2.5-flash').replace(/^models\//, '').replace(/[^a-zA-Z0-9._-]/g, '') || 'gemini-2.5-flash';
+        const sysText = messages
+          .filter((m) => m?.role === 'system')
+          .map((m) => (typeof m?.content === 'string' ? m.content : ''))
+          .filter(Boolean)
+          .join('\n')
+          .trim();
+        const contents = messages
+          .filter((m) => m?.role !== 'system')
+          .map((m) => {
+            const role = m?.role === 'assistant' ? 'model' : 'user';
+            const parts = [];
+            if (Array.isArray(m?.content)) {
+              for (const part of m.content) {
+                if (part?.type === 'text' && typeof part.text === 'string' && part.text.trim()) {
+                  parts.push({ text: part.text });
+                } else if (part?.type === 'image_url' && typeof part.image_url?.url === 'string') {
+                  const mm = part.image_url.url.match(/^data:(image\/(?:jpeg|png|webp|gif));base64,(.+)$/i);
+                  if (mm) {
+                    parts.push({
+                      inline_data: { mime_type: mm[1].toLowerCase(), data: mm[2] },
+                    });
+                  }
+                }
+              }
+            } else {
+              parts.push({ text: String(m?.content || '') });
+            }
+            return { role, parts: parts.length ? parts : [{ text: 'Привет' }] };
+          });
+        const gUrl = `https://generativelanguage.googleapis.com/v1beta/models/${cleanModel}:generateContent`;
+        const upstream = await fetchWithTimeout(gUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey,
+          },
+          body: JSON.stringify({
+            ...(sysText ? { systemInstruction: { parts: [{ text: sysText }] } } : {}),
+            contents: contents.length ? contents : [{ role: 'user', parts: [{ text: 'Привет' }] }],
+            generationConfig: {
+              maxOutputTokens: maxTokens,
+              temperature,
+            },
+          }),
+        }, 25000);
+        const data = await upstream.json().catch(() => ({}));
+        if (!upstream.ok) {
+          return sendHttpJson(res, upstream.status, {
+            ok: false,
+            error: data?.error?.message || `Gemini HTTP ${upstream.status} (${cleanModel})`,
+          });
+        }
+        const candParts = data?.candidates?.[0]?.content?.parts;
+        const text = Array.isArray(candParts)
+          ? candParts.filter((p) => typeof p?.text === 'string' && !p?.thought).map((p) => p.text).join('').trim()
+          : '';
+        const um = data?.usageMetadata;
+        const usage = um
+          ? {
+              prompt_tokens: Number(um.promptTokenCount || 0),
+              completion_tokens: Number(um.candidatesTokenCount || 0),
+              total_tokens: Number(um.totalTokenCount || (Number(um.promptTokenCount || 0) + Number(um.candidatesTokenCount || 0))),
+            }
+          : undefined;
+        return sendHttpJson(res, 200, { choices: [{ message: { content: text } }], usage });
+      }
 
       if (targetUrl.hostname === 'api.anthropic.com') {
         const sysMsg = messages.filter((m) => m?.role === 'system').map((m) => String(m?.content || '')).join('\n').trim();
