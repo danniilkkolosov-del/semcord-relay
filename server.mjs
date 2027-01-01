@@ -4,11 +4,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
+import { synthesizeEdgeNeuralTts } from './edgeTts.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 7860);
 const REGION = process.env.SEMCORD_REGION || 'EU-Frankfurt';
-const SERVER_VERSION = '1.1.14';
+const SERVER_VERSION = '1.1.15';
 const SERVER_BUILD = 16;
 const STORE_PATH = process.env.SEMCORD_STORE_PATH || path.join(__dirname, 'data', 'semcord_store.json');
 const MEDIA_DIR = process.env.SEMCORD_MEDIA_DIR || path.join(path.dirname(STORE_PATH), 'media');
@@ -2998,17 +2999,29 @@ async function buildIceServers() {
     if (!isAccessAllowed(userId)) return sendHttpJson(res, 403, { ok: false, error: 'Access denied' });
     if (Math.abs(Date.now() - ts) > 5 * 60 * 1000) return sendHttpJson(res, 400, { ok: false, error: 'Timestamp expired' });
     if (!verifyUserSignature(userId, `semcord-ai:${userId}:${ts}`, signature)) return sendHttpJson(res, 403, { ok: false, error: 'Invalid signature' });
-    if (!apiKey) return sendHttpJson(res, 400, { ok: false, error: 'Укажите TTS API-ключ в Настройки → ИИ → Голосовой бот' });
 
     try {
       const body = await readJsonBody(req, 64 * 1024);
-      const provider = String(body.provider || 'elevenlabs').trim().toLowerCase();
+      const provider = String(body.provider || 'edge').trim().toLowerCase();
       const text = String(body.text || '').replace(/\s+/g, ' ').trim().slice(0, 600);
       const voiceId = String(body.voiceId || '').trim().slice(0, 120);
       const model = String(body.model || '').trim().slice(0, 80);
       const speedRaw = Number(body.speed);
       const speed = Number.isFinite(speedRaw) ? Math.max(0.5, Math.min(2.0, speedRaw)) : 1.0;
       if (!text) return sendHttpJson(res, 400, { ok: false, error: 'Пустой текст для озвучки' });
+
+      if (provider === 'edge') {
+        const edgeVoice = voiceId || 'ru-RU-DmitryNeural';
+        const mp3Buf = await synthesizeEdgeNeuralTts(text, edgeVoice, speed, 12000);
+        return sendHttpJson(res, 200, {
+          ok: true,
+          audioB64: mp3Buf.toString('base64'),
+          mime: 'audio/mpeg',
+          provider: 'edge',
+        });
+      }
+
+      if (!apiKey) return sendHttpJson(res, 400, { ok: false, error: 'Укажите TTS API-ключ в Настройки → ИИ → Голосовой бот' });
 
       let resp;
       let mime = 'audio/mpeg';

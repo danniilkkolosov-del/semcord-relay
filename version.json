@@ -1,9 +1,9 @@
 {
-  "version": "1.1.14",
-  "build": 20,
-  "downloadUrl": "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.1.14/SemCord-Setup-1.1.14.exe",
-  "sha256": "11a849c7654bd128ffbcb87bcb6f72d586cd9eaacb6ba793bd3bc4b72112c2d2",
-  "sizeBytes": 68230615,
-  "changelog": "Голосовой ИИ-бот: выбор системного голоса Windows или API-ключа TTS (ElevenLabs/OpenAI/Yandex/Fish/Groq без VPN через EU), умный фильтр шорохов с коммитом через 3 сек без речи, стабильный Push-to-Talk без мерцания с поддержкой боковых кнопок мыши (Mouse4/Mouse5). Новая вкладка «Горячие клавиши» в настройках с галкой включения и свободной перенастройкой любых клавиш и кнопок мыши.",
-  "publishedAt": "2027-01-01T06:36:00Z"
+  "version": "1.1.15",
+  "build": 21,
+  "downloadUrl": "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.1.15/SemCord-Setup-1.1.15.exe",
+  "sha256": "006a10960d320d26ba2171c86ae7ae2862d67196355e659c43b50720fd042107",
+  "sizeBytes": 68231802,
+  "changelog": "Голосовой ИИ-бот: добавлены бесплатные живые нейросетевые голоса Microsoft Edge Neural (Дмитрий и Светлана, 0 ₽, без API-ключа, работают в РФ без VPN через EU-сервер, с авто-страховкой на системный голос Windows). Исправлен баг, когда бот проговаривал «Ник: Ответ» вслух.",
+  "publishedAt": "2027-01-01T07:04:00Z"
 }
