@@ -1,8 +1,8 @@
 {
-  "version": "1.1.11",
-  "build": 17,
-  "sha256": "a349e6fa91aa288fe692fa131258aa4eb74b946985933537e11614c1480fc988",
-  "sizeBytes": 68207515,
-  "downloadUrl": "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.1.11/SemCord-Setup-1.1.11.exe",
-  "changelog": "Надёжное переподключение WS (таймаут 12с, wake после сна/сети, кликабельная плашка, без автопереключения на зеркало); GPU/HW флаги + бейдж HW/CPU; пресеты 720p 60/120 fps (P2P); единое окно показа и управления ScreenShareModal; фикс мультимонитора (EnumDisplayMonitors)."
+  "version": "1.1.12",
+  "build": 18,
+  "sha256": "90811cb2980464b175b8b228bef2d8859df330579c929843efa02e0c347d5733",
+  "sizeBytes": 68223179,
+  "downloadUrl": "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.1.12/SemCord-Setup-1.1.12.exe",
+  "changelog": "Голосовой ИИ-бот в ГС-каналах (слушает всех по никам, говорит через Windows SAPI, кастомный ник/аватарка/стиль, 2 режима + экономия токенов); Джарвис-автопилот ПК (отдельная вкладка настроек, Vision, стоп F8); точный счётчик лимитов ИИ; полный Zero-Clutter без API-ключа."
 }

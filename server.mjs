@@ -8,7 +8,7 @@ import { WebSocketServer } from 'ws';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 7860);
 const REGION = process.env.SEMCORD_REGION || 'EU-Frankfurt';
-const SERVER_VERSION = '1.1.11';
+const SERVER_VERSION = '1.1.12';
 const SERVER_BUILD = 16;
 const STORE_PATH = process.env.SEMCORD_STORE_PATH || path.join(__dirname, 'data', 'semcord_store.json');
 const MEDIA_DIR = process.env.SEMCORD_MEDIA_DIR || path.join(path.dirname(STORE_PATH), 'media');
@@ -2596,7 +2596,7 @@ async function buildIceServers() {
     const now = Date.now();
     const bucket = aiRateBuckets.get(ip);
     if (!bucket || now > bucket.resetAt) aiRateBuckets.set(ip, { count: 1, resetAt: now + 60_000 });
-    else if (bucket.count >= 25) return sendHttpJson(res, 429, { ok: false, error: 'Rate limit exceeded' });
+    else if (bucket.count >= 45) return sendHttpJson(res, 429, { ok: false, error: 'Rate limit exceeded' });
     else bucket.count++;
 
     const userId = String(req.headers['x-user-id'] || '').trim();
@@ -2607,7 +2607,7 @@ async function buildIceServers() {
     if (Math.abs(Date.now() - ts) > 5 * 60 * 1000) return sendHttpJson(res, 400, { ok: false, error: 'Timestamp expired' });
     if (!verifyUserSignature(userId, `semcord-ai:${userId}:${ts}`, signature)) return sendHttpJson(res, 403, { ok: false, error: 'Invalid signature' });
     try {
-      const body = await readJsonBody(req, 64 * 1024);
+      const body = await readJsonBody(req, 1536 * 1024);
       const targetUrl = new URL(String(body.providerUrl || ''));
       if (
         targetUrl.protocol !== 'https:' ||
@@ -2631,7 +2631,27 @@ async function buildIceServers() {
         const sysMsg = messages.filter((m) => m?.role === 'system').map((m) => String(m?.content || '')).join('\n').trim();
         const chatMsgs = messages
           .filter((m) => m?.role !== 'system')
-          .map((m) => ({ role: m?.role === 'assistant' ? 'assistant' : 'user', content: String(m?.content || '') }));
+          .map((m) => {
+            const role = m?.role === 'assistant' ? 'assistant' : 'user';
+            if (Array.isArray(m?.content)) {
+              const blocks = [];
+              for (const part of m.content) {
+                if (part?.type === 'text' && typeof part.text === 'string') {
+                  blocks.push({ type: 'text', text: part.text });
+                } else if (part?.type === 'image_url' && typeof part.image_url?.url === 'string') {
+                  const mm = part.image_url.url.match(/^data:(image\/(?:jpeg|png|webp|gif));base64,(.+)$/i);
+                  if (mm) {
+                    blocks.push({
+                      type: 'image',
+                      source: { type: 'base64', media_type: mm[1].toLowerCase(), data: mm[2] },
+                    });
+                  }
+                }
+              }
+              return { role, content: blocks.length ? blocks : [{ type: 'text', text: 'Привет' }] };
+            }
+            return { role, content: String(m?.content || '') };
+          });
         const upstream = await fetchWithTimeout(targetUrl.toString(), {
           method: 'POST',
           headers: {
@@ -2652,7 +2672,14 @@ async function buildIceServers() {
           return sendHttpJson(res, upstream.status, { ok: false, error: data?.error?.message || `Anthropic HTTP ${upstream.status}` });
         }
         const text = String(data?.content?.map((c) => c?.text || '').join('') || '').trim();
-        return sendHttpJson(res, 200, { choices: [{ message: { content: text } }] });
+        const usage = data?.usage
+          ? {
+              prompt_tokens: Number(data.usage.input_tokens || 0),
+              completion_tokens: Number(data.usage.output_tokens || 0),
+              total_tokens: Number(data.usage.input_tokens || 0) + Number(data.usage.output_tokens || 0),
+            }
+          : undefined;
+        return sendHttpJson(res, 200, { choices: [{ message: { content: text } }], usage });
       }
 
       const upstream = await fetchWithTimeout(targetUrl.toString(), {
@@ -2670,11 +2697,25 @@ async function buildIceServers() {
         }),
       }, 25000);
       const txt = await upstream.text();
-      res.writeHead(upstream.status, {
+      const outHeaders = {
         'Content-Type': 'application/json; charset=utf-8',
         'X-Content-Type-Options': 'nosniff',
         'Access-Control-Allow-Origin': '*',
-      });
+        'Access-Control-Expose-Headers':
+          'x-ratelimit-limit-requests, x-ratelimit-remaining-requests, x-ratelimit-limit-tokens, x-ratelimit-remaining-tokens, x-ratelimit-reset-requests, x-ratelimit-reset-tokens',
+      };
+      for (const h of [
+        'x-ratelimit-limit-requests',
+        'x-ratelimit-remaining-requests',
+        'x-ratelimit-limit-tokens',
+        'x-ratelimit-remaining-tokens',
+        'x-ratelimit-reset-requests',
+        'x-ratelimit-reset-tokens',
+      ]) {
+        const v = upstream.headers.get(h);
+        if (v) outHeaders[h] = v;
+      }
+      res.writeHead(upstream.status, outHeaders);
       res.end(txt);
       return;
     } catch (err) {
@@ -2688,7 +2729,7 @@ async function buildIceServers() {
     const now = Date.now();
     const bucket = aiRateBuckets.get(ip);
     if (!bucket || now > bucket.resetAt) aiRateBuckets.set(ip, { count: 1, resetAt: now + 60_000 });
-    else if (bucket.count >= 25) return sendHttpJson(res, 429, { ok: false, error: 'Rate limit exceeded' });
+    else if (bucket.count >= 45) return sendHttpJson(res, 429, { ok: false, error: 'Rate limit exceeded' });
     else bucket.count++;
 
     const userId = String(req.headers['x-user-id'] || '').trim();
@@ -2745,7 +2786,7 @@ async function buildIceServers() {
     const now = Date.now();
     const bucket = aiRateBuckets.get(ip);
     if (!bucket || now > bucket.resetAt) aiRateBuckets.set(ip, { count: 1, resetAt: now + 60_000 });
-    else if (bucket.count >= 25) return sendHttpJson(res, 429, { ok: false, error: 'Rate limit exceeded' });
+    else if (bucket.count >= 45) return sendHttpJson(res, 429, { ok: false, error: 'Rate limit exceeded' });
     else bucket.count++;
 
     const userId = String(req.headers['x-user-id'] || '').trim();
@@ -2791,7 +2832,7 @@ async function buildIceServers() {
       }
 
       if (provider === 'openai') {
-        const ext = audioMime.includes('ogg') ? 'ogg' : audioMime.includes('mp4') ? 'm4a' : 'webm';
+        const ext = audioMime.includes('wav') ? 'wav' : audioMime.includes('ogg') ? 'ogg' : audioMime.includes('mp4') ? 'm4a' : 'webm';
         const fd = new FormData();
         fd.append('file', new Blob([audioBuf], { type: audioMime }), `voice.${ext}`);
         fd.append('model', 'whisper-1');
@@ -2803,7 +2844,14 @@ async function buildIceServers() {
         );
         const data = await resp.json().catch(() => ({}));
         if (!resp.ok) return sendHttpJson(res, resp.status, { ok: false, error: data?.error?.message || `OpenAI Whisper HTTP ${resp.status}` });
-        return sendHttpJson(res, 200, { ok: true, text: String(data?.text || '').trim() });
+        return sendHttpJson(res, 200, {
+          ok: true,
+          text: String(data?.text || '').trim(),
+          rateLimit: {
+            limitRequests: Number(resp.headers.get('x-ratelimit-limit-requests') || 0) || undefined,
+            remainingRequests: Number(resp.headers.get('x-ratelimit-remaining-requests') || 0) || undefined,
+          },
+        });
       }
 
       if (provider !== 'groq') {
@@ -2811,7 +2859,7 @@ async function buildIceServers() {
       }
 
       // Groq Whisper large-v3-turbo (ultra-fast free tier!)
-      const ext = audioMime.includes('ogg') ? 'ogg' : audioMime.includes('mp4') ? 'm4a' : 'webm';
+      const ext = audioMime.includes('wav') ? 'wav' : audioMime.includes('ogg') ? 'ogg' : audioMime.includes('mp4') ? 'm4a' : 'webm';
       const fd = new FormData();
       fd.append('file', new Blob([audioBuf], { type: audioMime }), `voice.${ext}`);
       fd.append('model', 'whisper-large-v3-turbo');
@@ -2828,7 +2876,15 @@ async function buildIceServers() {
       );
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) return sendHttpJson(res, resp.status, { ok: false, error: data?.error?.message || `Whisper HTTP ${resp.status}` });
-      return sendHttpJson(res, 200, { ok: true, text: String(data?.text || '').trim() });
+      return sendHttpJson(res, 200, {
+        ok: true,
+        text: String(data?.text || '').trim(),
+        rateLimit: {
+          limitRequests: Number(resp.headers.get('x-ratelimit-limit-requests') || 0) || undefined,
+          remainingRequests: Number(resp.headers.get('x-ratelimit-remaining-requests') || 0) || undefined,
+          resetRequests: resp.headers.get('x-ratelimit-reset-requests') || undefined,
+        },
+      });
     } catch (err) {
       return sendHttpJson(res, 502, { ok: false, error: err?.message || 'Transcription error' });
     }
