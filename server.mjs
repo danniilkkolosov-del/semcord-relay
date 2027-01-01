@@ -123,8 +123,8 @@ const AI_DETECT_PROVIDERS = [
     label: 'Google Gemini',
     modelsUrl: 'https://generativelanguage.googleapis.com/v1beta/openai/models',
     chatUrl: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
-    defaultModel: 'gemini-2.5-flash',
-    preferred: ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash', 'gemini-1.5-flash'],
+    defaultModel: 'gemini-flash-latest',
+    preferred: ['gemini-3.5-flash-lite', 'gemini-flash-latest', 'gemini-3-flash-preview', 'gemini-3.1-flash-lite', 'gemini-flash-lite-latest', 'gemini-2.5-flash', 'gemini-2.5-flash-lite'],
   },
   {
     id: 'openrouter',
@@ -2658,27 +2658,39 @@ async function buildIceServers() {
             }
             return { role, parts: parts.length ? parts : [{ text: 'Привет' }] };
           });
-        const gUrl = `https://generativelanguage.googleapis.com/v1beta/models/${cleanModel}:generateContent`;
-        const upstream = await fetchWithTimeout(gUrl, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-goog-api-key': apiKey,
-          },
-          body: JSON.stringify({
-            ...(sysText ? { systemInstruction: { parts: [{ text: sysText }] } } : {}),
-            contents: contents.length ? contents : [{ role: 'user', parts: [{ text: 'Привет' }] }],
-            generationConfig: {
-              maxOutputTokens: maxTokens,
-              temperature,
+        const callGemini = (mName) =>
+          fetchWithTimeout(`https://generativelanguage.googleapis.com/v1beta/models/${mName}:generateContent`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': apiKey,
             },
-          }),
-        }, 25000);
-        const data = await upstream.json().catch(() => ({}));
+            body: JSON.stringify({
+              ...(sysText ? { systemInstruction: { parts: [{ text: sysText }] } } : {}),
+              contents: contents.length ? contents : [{ role: 'user', parts: [{ text: 'Привет' }] }],
+              generationConfig: {
+                maxOutputTokens: maxTokens,
+                temperature,
+              },
+            }),
+          }, 25000);
+
+        let usedModel = cleanModel;
+        let upstream = await callGemini(usedModel);
+        let data = await upstream.json().catch(() => ({}));
+        if (!upstream.ok && upstream.status === 404) {
+          for (const fb of ['gemini-3.5-flash-lite', 'gemini-flash-latest', 'gemini-3.1-flash-lite']) {
+            if (fb === usedModel) continue;
+            usedModel = fb;
+            upstream = await callGemini(usedModel);
+            data = await upstream.json().catch(() => ({}));
+            if (upstream.ok || upstream.status !== 404) break;
+          }
+        }
         if (!upstream.ok) {
           return sendHttpJson(res, upstream.status, {
             ok: false,
-            error: data?.error?.message || `Gemini HTTP ${upstream.status} (${cleanModel})`,
+            error: data?.error?.message || `Gemini HTTP ${upstream.status} (${usedModel})`,
           });
         }
         const candParts = data?.candidates?.[0]?.content?.parts;
@@ -2876,25 +2888,35 @@ async function buildIceServers() {
       if (!audioBuf.length) return sendHttpJson(res, 400, { ok: false, error: 'Пустое аудио' });
 
       if (provider === 'gemini') {
-        const resp = await fetchWithTimeout(
-          'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
-            body: JSON.stringify({
-              contents: [
-                {
-                  parts: [
-                    { text: 'Расшифруй это голосовое сообщение дословно на языке говорящего. Верни только текст без комментариев и кавычек.' },
-                    { inline_data: { mime_type: audioMime, data: audioBuf.toString('base64') } },
-                  ],
-                },
-              ],
-            }),
-          },
-          30000
-        );
-        const data = await resp.json().catch(() => ({}));
+        const callGeminiAudio = (mName) =>
+          fetchWithTimeout(
+            `https://generativelanguage.googleapis.com/v1beta/models/${mName}:generateContent`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+              body: JSON.stringify({
+                contents: [
+                  {
+                    parts: [
+                      { text: 'Расшифруй это голосовое сообщение дословно на языке говорящего. Верни только текст без комментариев и кавычек.' },
+                      { inline_data: { mime_type: audioMime, data: audioBuf.toString('base64') } },
+                    ],
+                  },
+                ],
+              }),
+            },
+            30000
+          );
+        let resp = await callGeminiAudio('gemini-3.5-flash-lite');
+        let data = await resp.json().catch(() => ({}));
+        if (!resp.ok && resp.status === 404) {
+          resp = await callGeminiAudio('gemini-flash-latest');
+          data = await resp.json().catch(() => ({}));
+        }
+        if (!resp.ok && resp.status === 404) {
+          resp = await callGeminiAudio('gemini-2.5-flash');
+          data = await resp.json().catch(() => ({}));
+        }
         if (!resp.ok) return sendHttpJson(res, resp.status, { ok: false, error: data?.error?.message || `Gemini HTTP ${resp.status}` });
         const text = String(data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
         return sendHttpJson(res, 200, { ok: true, text });
