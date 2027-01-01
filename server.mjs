@@ -8,7 +8,7 @@ import { WebSocketServer } from 'ws';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 7860);
 const REGION = process.env.SEMCORD_REGION || 'EU-Frankfurt';
-const SERVER_VERSION = '1.1.10';
+const SERVER_VERSION = '1.1.11';
 const SERVER_BUILD = 16;
 const STORE_PATH = process.env.SEMCORD_STORE_PATH || path.join(__dirname, 'data', 'semcord_store.json');
 const MEDIA_DIR = process.env.SEMCORD_MEDIA_DIR || path.join(path.dirname(STORE_PATH), 'media');

@@ -1,8 +1,8 @@
 {
-    "version":  "1.1.10",
-    "build":  16,
-    "sha256":  "ffa00116671e8741780e2edc0b5d710b7263d918ce0689c00fc0efb912e0c166",
-    "sizeBytes":  68202477,
-    "downloadUrl":  "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.1.10/SemCord-Setup-1.1.10.exe",
-    "changelog":  "0 ₽ оптимизации задержки (аппаратный H.264, бинарная мышь 9 байт / 250 Гц, живой fps/кодек/мс в шторке) и перехват Win / Win+D / Alt+Tab через Win32 WH_KEYBOARD_LL при блокировке клавиатуры"
+  "version": "1.1.11",
+  "build": 17,
+  "sha256": "a349e6fa91aa288fe692fa131258aa4eb74b946985933537e11614c1480fc988",
+  "sizeBytes": 68207515,
+  "downloadUrl": "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.1.11/SemCord-Setup-1.1.11.exe",
+  "changelog": "Надёжное переподключение WS (таймаут 12с, wake после сна/сети, кликабельная плашка, без автопереключения на зеркало); GPU/HW флаги + бейдж HW/CPU; пресеты 720p 60/120 fps (P2P); единое окно показа и управления ScreenShareModal; фикс мультимонитора (EnumDisplayMonitors)."
 }
