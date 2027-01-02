@@ -1,16 +1,16 @@
 {
-  "version": "1.2.0",
-  "build": 22,
-  "downloadUrl": "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.2.0/SemCord-Setup-1.2.0.exe",
-  "sha256": "9fa7b9ccc2976050d3d04628e3f0e27adb9d1a0e59c96e4e678b2d05644d6a8f",
-  "sizeBytes": 68263583,
-  "changelog": "Android APK (3.1 МБ, оптимизация батареи), единые автообновления ПК+Android, облачный вход ID+пароль и QR, фоновые звонки, трансляция и двустороннее управление экраном ПК↔телефон, роль «Гл. админ» и бейджи платформ.",
+  "version": "1.2.1",
+  "build": 24,
+  "downloadUrl": "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.2.1/SemCord-Setup-1.2.1.exe",
+  "sha256": "4e64fec22bcf7f42ea1f90d8d135560fcc254a1cff28e73403a81c520edd5d99",
+  "sizeBytes": 68263229,
+  "changelog": "Исправлен вылет при запуске на Android, налёт на статус-бар/вырез камеры (Android 7–16), стабильность звонков (AudioFocus + Bluetooth + fallback микрофона), плотные контрастные темы и защита от наложения иконок на узких экранах.",
   "android": {
-    "version": "1.2.0",
-    "build": 23,
-    "downloadUrl": "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.2.0/SemCord-1.2.0.apk",
-    "sha256": "746dc6d8ff024fd68b257216a1b0111f2acc5f54b6c3df3946704038c5825eed",
-    "sizeBytes": 3293885,
-    "changelog": "Первый релиз SemCord для Android (3.1 МБ): Discord-дизайн, вход ID+пароль/QR, фоновые звонки в играх, трансляция экрана и двустороннее управление ПК↔телефон, автообновления APK, ультра-низкий расход батареи и ОЗУ."
+    "version": "1.2.1",
+    "build": 24,
+    "downloadUrl": "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.2.1/SemCord-1.2.1.apk",
+    "sha256": "ccb1e2bd1c2908f513924eb581c4cb4cacf6f5171f0b04ee79fa82846ad6a7fc",
+    "sizeBytes": 3297393,
+    "changelog": "Исправлен вылет при запуске (undefined.trim), нативный Edge-to-Edge WindowInsets (Android 7–16), Bluetooth/AudioFocus, аппаратный шумодав по умолчанию (экономия батареи), самовосстановление Keystore, чистые контрастные темы и защита от наложения кнопок."
   }
 }
