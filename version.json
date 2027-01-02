@@ -1,16 +1,16 @@
 {
-  "version": "1.2.3",
-  "build": 26,
-  "downloadUrl": "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.2.3/SemCord-Setup-1.2.3.exe",
-  "sha256": "e9cd1e16b0924ce054aea035852fd7c01983ccdc01ab52c4f39756363c8cb6c2",
-  "sizeBytes": 68264653,
-  "changelog": "Исправлено подключение Android к серверу (авто-исцеление relayUrl), починен QR-вход на ПК с умным сжатием и копированием ID в 1 клик, заработала вкладка «Серверы» с плавными переходами, новые мобильные Настройки и градиентная иконка SemCord.",
+  "version": "1.2.5",
+  "build": 28,
+  "downloadUrl": "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.2.5/SemCord-Setup-1.2.5.exe",
+  "sha256": "ab002d86fb0482a0b59a927a3edb358ebc0737071495e78bbddb8e7619163586",
+  "sizeBytes": 68270151,
+  "changelog": "Мульти-устройства (ПК + телефон одновременно без конфликтов и переподключений), нормальный полноэкранный показ и управление экраном телефона с ПК, быстрая проверка обновлений (<1 с), настройка скорости плавных анимаций во «Внешнем виде» и убран лишний выбор цвета аватара.",
   "android": {
-    "version": "1.2.4",
-    "build": 27,
-    "downloadUrl": "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.2.4/SemCord-1.2.4.apk",
-    "sha256": "116ee4fccfce9d99a796a7c79f22927d9a989a41b9e8415c5735458df4eec52b",
-    "sizeBytes": 3304817,
-    "changelog": "Исправлено сканирование QR-кода входа с ПК (нативный BarcodeDetector + автофокус + зум 2× + выбор фото) и новая механика управления экраном с телефона: тап = ЛКМ, свайп = колёсико, зажать = ПКМ, зажать+тянуть = выделение, 2 пальца = зум и панорамирование, убраны лишние кнопки (сверху только «Клавиатура»)."
+    "version": "1.2.5",
+    "build": 28,
+    "downloadUrl": "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.2.5/SemCord-1.2.5.apk",
+    "sha256": "f8010726480ba40ae5dd6b2c87a385ca18802840f231d1ee1aa9135f0eafc502",
+    "sizeBytes": 3309913,
+    "changelog": "Исправлены частые переподключения (мульти-сессии ПК+телефон + адаптивный heartbeat), звук при входе в ГС/звонок работает сразу без перевключения, починены уведомления/подсказки, плавные анимации и их скорость, поворот/переключение камеры, горизонтальный режим, Спец. возможности Android (exported=true) и полный экран при демонстрации с телефона."
   }
 }

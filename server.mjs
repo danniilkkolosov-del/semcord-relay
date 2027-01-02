@@ -9,8 +9,8 @@ import { synthesizeEdgeNeuralTts } from './edgeTts.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 7860);
 const REGION = process.env.SEMCORD_REGION || 'EU-Frankfurt';
-const SERVER_VERSION = '1.2.3';
-const SERVER_BUILD = 26;
+const SERVER_VERSION = '1.2.5';
+const SERVER_BUILD = 28;
 const STORE_PATH = process.env.SEMCORD_STORE_PATH || path.join(__dirname, 'data', 'semcord_store.json');
 const MEDIA_DIR = process.env.SEMCORD_MEDIA_DIR || path.join(path.dirname(STORE_PATH), 'media');
 const AVATAR_DIR = process.env.SEMCORD_AVATAR_DIR || path.join(path.dirname(STORE_PATH), 'avatars');
@@ -242,7 +242,9 @@ const MIME_TYPES = {
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
 
 // --- Runtime state ---
-const clients = new Map();          // userId -> { ws, userId, tag, x25519Pub, ed25519Pub, displayName, avatarColor, status, customStatus, lastIp, lastSeen }
+const clients = new Map();          // userId -> primary/latest active session { ws, sessionId, deviceId, userId, ... }
+const userSockets = new Map();      // userId -> Set<session> (multi-device PC + Phone simultaneously!)
+const MAX_SESSIONS_PER_USER = 6;
 const profiles = new Map();         // userId -> profile
 const friendships = new Map();      // pairKey(a,b) -> { a, b, since }
 const pendingFriendInvites = new Map(); // inviteId -> { inviteId, from, to, ts }
@@ -1136,6 +1138,119 @@ function serializeVoiceRoom(room) {
   };
 }
 
+function getUserSessions(userId) {
+  const set = userSockets.get(userId);
+  if (!set || set.size === 0) {
+    const c = clients.get(userId);
+    return c && c.ws.readyState === 1 ? [c] : [];
+  }
+  const out = [];
+  for (const s of set) {
+    if (s.ws && s.ws.readyState === 1) out.push(s);
+  }
+  return out;
+}
+
+function sendToUserSessions(userId, payload, excludeWs = null) {
+  const list = getUserSessions(userId);
+  if (!list.length) return 0;
+  const str = JSON.stringify(payload);
+  const len = Buffer.byteLength(str, 'utf8');
+  let sent = 0;
+  for (const s of list) {
+    if (excludeWs && s.ws === excludeWs) continue;
+    try {
+      s.ws.send(str);
+      addServerOut(len);
+      sent++;
+    } catch {}
+  }
+  return sent;
+}
+
+function sendToUserSessionById(userId, sessionId, payload) {
+  const list = getUserSessions(userId);
+  if (!list.length) return false;
+  const match = sessionId ? list.find((s) => s.sessionId === sessionId) : null;
+  if (match) {
+    sendJson(match.ws, payload);
+    return true;
+  }
+  return sendToUserSessions(userId, payload) > 0;
+}
+
+function sendBinaryToUserSession(userId, buf, preferredSessionId = null) {
+  const list = getUserSessions(userId);
+  if (!list.length) return false;
+  const target = (preferredSessionId && list.find((s) => s.sessionId === preferredSessionId)) || list[list.length - 1];
+  if (!target || target.ws.readyState !== 1) return false;
+  try {
+    target.ws.send(buf, { binary: true, compress: false });
+    addServerOut(buf.length);
+    addUsage(userId, 'call', buf.length);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function closeAllUserSessions(userId, code, reason, notifyPayload = null) {
+  const set = userSockets.get(userId);
+  const list = set ? Array.from(set) : (clients.get(userId) ? [clients.get(userId)] : []);
+  for (const s of list) {
+    if (!s?.ws) continue;
+    if (notifyPayload && s.ws.readyState === 1) sendJson(s.ws, notifyPayload);
+    try { s.ws.close(code, reason); } catch {}
+  }
+}
+
+function registerUserSession(userId, session) {
+  let set = userSockets.get(userId);
+  if (!set) {
+    set = new Set();
+    userSockets.set(userId, set);
+  }
+  // Replace ONLY an older socket from the EXACT same deviceId (never kick another device like PC <-> Phone!)
+  for (const old of Array.from(set)) {
+    if (!old.ws || old.ws.readyState > 1) {
+      set.delete(old);
+      continue;
+    }
+    if (session.deviceId && old.deviceId && old.deviceId === session.deviceId && old.ws !== session.ws) {
+      set.delete(old);
+      try { old.ws.close(4000, 'Replaced same device'); } catch {}
+    }
+  }
+  while (set.size >= MAX_SESSIONS_PER_USER) {
+    const oldest = set.values().next().value;
+    if (!oldest) break;
+    set.delete(oldest);
+    try { oldest.ws.close(4000, 'Session limit'); } catch {}
+  }
+  set.add(session);
+  clients.set(userId, session);
+}
+
+function unregisterUserSession(userId, ws) {
+  const set = userSockets.get(userId);
+  if (set) {
+    for (const s of Array.from(set)) {
+      if (s.ws === ws || !s.ws || s.ws.readyState > 1) set.delete(s);
+    }
+    if (set.size === 0) {
+      userSockets.delete(userId);
+      clients.delete(userId);
+      return 0;
+    }
+    const remaining = Array.from(set);
+    clients.set(userId, remaining[remaining.length - 1]);
+    return remaining.length;
+  }
+  const cur = clients.get(userId);
+  if (cur && cur.ws === ws) clients.delete(userId);
+  return clients.has(userId) ? 1 : 0;
+}
+
 function broadcastToServer(serverId, payload, excludeUserId = null) {
   const srv = servers.get(serverId);
   if (!srv) return;
@@ -1143,10 +1258,11 @@ function broadcastToServer(serverId, payload, excludeUserId = null) {
   const len = Buffer.byteLength(str, 'utf8');
   for (const m of srv.members) {
     if (m.userId === excludeUserId) continue;
-    const live = clients.get(m.userId);
-    if (live && live.ws.readyState === 1) {
-      live.ws.send(str);
-      addServerOut(len);
+    for (const live of getUserSessions(m.userId)) {
+      try {
+        live.ws.send(str);
+        addServerOut(len);
+      } catch {}
     }
   }
 }
@@ -1154,10 +1270,12 @@ function broadcastToServer(serverId, payload, excludeUserId = null) {
 function broadcastGlobal(payload) {
   const str = JSON.stringify(payload);
   const len = Buffer.byteLength(str, 'utf8');
-  for (const live of clients.values()) {
-    if (live && live.ws.readyState === 1) {
-      live.ws.send(str);
-      addServerOut(len);
+  for (const uid of userSockets.keys()) {
+    for (const live of getUserSessions(uid)) {
+      try {
+        live.ws.send(str);
+        addServerOut(len);
+      } catch {}
     }
   }
 }
@@ -1179,16 +1297,14 @@ function clearVoiceRoomAndNotify(roomId, reason = 'room_closed') {
     if (k.startsWith(`${roomId}:`)) { clearTimeout(t); voiceTimers.delete(k); }
   }
   for (const uid of room.participants.keys()) {
-    const live = clients.get(uid);
-    if (live && live.ws.readyState === 1) sendJson(live.ws, { type: 'voice_kicked', roomId, reason });
+    sendToUserSessions(uid, { type: 'voice_kicked', roomId, reason });
   }
   voiceRooms.delete(roomId);
 }
 
 function enqueueOrDeliver(userId, payload, queueIfOffline = false) {
-  const live = clients.get(userId);
-  if (live && live.ws.readyState === 1) {
-    sendJson(live.ws, payload);
+  const sent = sendToUserSessions(userId, payload);
+  if (sent > 0) {
     return { deliveredOnline: true };
   }
   if (queueIfOffline) {
@@ -1431,10 +1547,11 @@ function broadcastPresence(userId) {
     for (const m of srv.members) {
       if (notified.has(m.userId)) continue;
       notified.add(m.userId);
-      const target = clients.get(m.userId);
-      if (target && target.ws.readyState === 1) {
-        target.ws.send(str);
-        addServerOut(len);
+      for (const target of getUserSessions(m.userId)) {
+        try {
+          target.ws.send(str);
+          addServerOut(len);
+        } catch {}
       }
     }
   }
@@ -1443,10 +1560,11 @@ function broadcastPresence(userId) {
     const peerId = f.a === userId ? f.b : f.a;
     if (notified.has(peerId)) continue;
     notified.add(peerId);
-    const target = clients.get(peerId);
-    if (target && target.ws.readyState === 1) {
-      target.ws.send(str);
-      addServerOut(len);
+    for (const target of getUserSessions(peerId)) {
+      try {
+        target.ws.send(str);
+        addServerOut(len);
+      } catch {}
     }
   }
 }
@@ -1706,8 +1824,7 @@ function kickUserFromVoiceAndCalls(userId, reason = 'admin_kicked') {
   if (!userId) return;
   for (const [roomId, room] of Array.from(voiceRooms.entries())) {
     if (!room.participants.has(userId)) continue;
-    const live = clients.get(userId);
-    if (live && live.ws.readyState === 1) sendJson(live.ws, { type: 'voice_kicked', roomId, reason });
+    sendToUserSessions(userId, { type: 'voice_kicked', roomId, reason });
     removeUserFromVoiceRoom(roomId, userId);
   }
   for (const [cid, s] of Array.from(activeDmCalls.entries())) {
@@ -1715,8 +1832,7 @@ function kickUserFromVoiceAndCalls(userId, reason = 'admin_kicked') {
     const peerId = s.a === userId ? s.b : s.a;
     clearAllDmTimers(cid);
     activeDmCalls.delete(cid);
-    const liveUser = clients.get(userId);
-    if (liveUser && liveUser.ws.readyState === 1) sendJson(liveUser.ws, { type: 'call_hangup', callId: cid, from: peerId, reason, ts: Date.now() });
+    sendToUserSessions(userId, { type: 'call_hangup', callId: cid, from: peerId, reason, ts: Date.now() });
     enqueueOrDeliver(peerId, { type: 'call_hangup', callId: cid, from: userId, reason: 'peer_disconnected', ts: Date.now() });
   }
 }
@@ -1819,10 +1935,7 @@ function deleteUserProfile(userId) {
   for (const [tokKey, sess] of Array.from(adminSessions.entries())) {
     if (sess.userId === userId) adminSessions.delete(tokKey);
   }
-  if (live) {
-    sendJson(live.ws, { type: 'auth_error', code: 'PROFILE_DELETED', error: 'Ваш профиль удалён администратором' });
-    try { live.ws.close(4013, 'Deleted'); } catch {}
-  }
+  closeAllUserSessions(userId, 4013, 'Deleted', { type: 'auth_error', code: 'PROFILE_DELETED', error: 'Ваш профиль удалён администратором' });
   saveLocalStore();
   scheduleSave();
   return true;
@@ -1840,11 +1953,7 @@ function banUser(userId) {
     if (sess.userId === userId) adminSessions.delete(tokKey);
   }
   kickUserFromVoiceAndCalls(userId, 'banned');
-  const live = clients.get(userId);
-  if (live) {
-    sendJson(live.ws, { type: 'auth_error', code: 'BANNED', error: 'Доступ закрыт администратором' });
-    try { live.ws.close(4010, 'Banned'); } catch {}
-  }
+  closeAllUserSessions(userId, 4010, 'Banned', { type: 'auth_error', code: 'BANNED', error: 'Доступ закрыт администратором' });
   saveLocalStore();
   scheduleSave();
 }
@@ -2540,8 +2649,7 @@ async function buildIceServers() {
         });
       } else if (action === 'kick' && targetId) {
         if (targetId === adminUserId) return sendHttpJson(res, 400, { ok: false, error: 'Нельзя отключить администратора' });
-        const live = clients.get(targetId);
-        if (live) { sendJson(live.ws, { type: 'auth_error', code: 'KICKED', error: 'Отключён администратором' }); try { live.ws.close(4012, 'Kicked'); } catch {} }
+        closeAllUserSessions(targetId, 4012, 'Kicked', { type: 'auth_error', code: 'KICKED', error: 'Отключён администратором' });
       } else if (action === 'kick_voice' && targetId) {
         kickUserFromVoiceAndCalls(targetId, 'admin_kicked');
       } else if (action === 'kick_chats' && targetId) {
@@ -2558,8 +2666,7 @@ async function buildIceServers() {
         if (!srv || !targetId || targetId === adminUserId) return sendHttpJson(res, 400, { ok: false, error: 'Некорректные параметры' });
         for (const ch of srv.channels) {
           if (ch.voiceRoomId && voiceRooms.get(ch.voiceRoomId)?.participants.has(targetId)) {
-            const live = clients.get(targetId);
-            if (live && live.ws.readyState === 1) sendJson(live.ws, { type: 'voice_kicked', roomId: ch.voiceRoomId, reason: 'admin_kicked' });
+            sendToUserSessions(targetId, { type: 'voice_kicked', roomId: ch.voiceRoomId, reason: 'admin_kicked' });
             removeUserFromVoiceRoom(ch.voiceRoomId, targetId);
           }
         }
@@ -3426,14 +3533,10 @@ wss.on('connection', (ws, req) => {
         }
         sess.lastFrameAt = Date.now();
         const peerId = sess.a === authedUserId ? sess.b : sess.a;
+        const peerSessionId = sess.a === authedUserId ? sess.bSessionId : sess.aSessionId;
         serverTraffic.inBytes += buf.length;
         addUsage(authedUserId, 'call', buf.length);
-        const target = clients.get(peerId);
-        if (target && target.ws.readyState === 1) {
-          target.ws.send(buf, { binary: true, compress: false });
-          addServerOut(buf.length);
-          addUsage(peerId, 'call', buf.length);
-        }
+        sendBinaryToUserSession(peerId, buf, peerSessionId);
         return;
       }
 
@@ -3446,12 +3549,7 @@ wss.on('connection', (ws, req) => {
         addUsage(authedUserId, 'call', buf.length);
         for (const [peerId, pState] of room.participants.entries()) {
           if (peerId === authedUserId || pState.deafened) continue;
-          const target = clients.get(peerId);
-          if (target && target.ws.readyState === 1) {
-            target.ws.send(buf, { binary: true, compress: false });
-            addServerOut(buf.length);
-            addUsage(peerId, 'call', buf.length);
-          }
+          sendBinaryToUserSession(peerId, buf, pState.sessionId || null);
         }
         return;
       }
@@ -3530,12 +3628,11 @@ wss.on('connection', (ws, req) => {
 
       clearTimeout(authTimer);
       authedUserId = userId;
+      const sessionId = randomHex(8);
+      const deviceId = String(msg.deviceId || '').trim().slice(0, 64);
       ws.semcordUserId = userId;
-
-      const existing = clients.get(userId);
-      if (existing && existing.ws !== ws && existing.ws.readyState === 1) {
-        existing.ws.close(4000, 'Replaced by new connection');
-      }
+      ws.semcordSessionId = sessionId;
+      ws.semcordDeviceId = deviceId;
 
       const prevProf = profiles.get(userId) || {};
       const validStatuses = new Set(['online', 'idle', 'dnd', 'invisible']);
@@ -3556,7 +3653,7 @@ wss.on('connection', (ws, req) => {
         updatedAt: Date.now(),
       };
       profiles.set(userId, profile);
-      clients.set(userId, { ws, ...profile, status: safeStatus, lastSeen: Date.now() });
+      registerUserSession(userId, { ws, sessionId, deviceId, ...profile, status: safeStatus, lastSeen: Date.now() });
       scheduleSave();
 
       // Gather user's servers and their active voice rooms
@@ -3940,6 +4037,8 @@ wss.on('connection', (ws, req) => {
         };
         appendHistory(dmHistory, pairKey(authedUserId, to), payload);
         const resDeliver = enqueueOrDeliver(to, payload, true);
+        // Sync outgoing DM to other connected devices of the same account (PC <-> Phone)
+        sendToUserSessions(authedUserId, payload, ws);
         sendJson(ws, { type: 'dm_sent', msgId: payload.msgId, to, deliveredOnline: resDeliver.deliveredOnline });
         break;
       }
@@ -3997,8 +4096,7 @@ wss.on('connection', (ws, req) => {
       case 'dm_typing': {
         const to = String(msg.to || '').trim();
         if (!to || !areFriends(authedUserId, to)) break;
-        const live = clients.get(to);
-        if (live && live.ws.readyState === 1) sendJson(live.ws, { type: 'dm_typing', from: authedUserId, active: Boolean(msg.active) });
+        sendToUserSessions(to, { type: 'dm_typing', from: authedUserId, active: Boolean(msg.active) });
         break;
       }
 
@@ -4482,6 +4580,13 @@ wss.on('connection', (ws, req) => {
         const ch = srv?.channels.find((c) => c.channelId === channelId && c.type === 'voice');
         if (!srv || !ch || !me || !srv.members.some((m) => m.userId === authedUserId)) break;
         const roomId = ch.voiceRoomId;
+        // If user is already in a voice room on another device of the same account, cleanly transfer voice without kicking WS
+        for (const [prevRid, prevRoom] of voiceRooms.entries()) {
+          const prevP = prevRoom.participants.get(authedUserId);
+          if (prevP && prevP.sessionId && prevP.sessionId !== ws.semcordSessionId) {
+            sendToUserSessionById(authedUserId, prevP.sessionId, { type: 'voice_kicked', roomId: prevRid, reason: 'switched_device' });
+          }
+        }
         removeUserFromAllVoiceRooms(authedUserId);
         clearVoiceTimer(roomId, authedUserId);
         let room = voiceRooms.get(roomId);
@@ -4491,6 +4596,7 @@ wss.on('connection', (ws, req) => {
         }
         room.participants.set(authedUserId, {
           userId: authedUserId,
+          sessionId: ws.semcordSessionId,
           displayName: me.displayName,
           avatarColor: me.avatarColor,
           avatarHash: me.avatarHash || '',
@@ -4534,6 +4640,8 @@ wss.on('connection', (ws, req) => {
         const roomId = String(msg.roomId || '');
         const room = voiceRooms.get(roomId);
         if (room && room.participants.has(authedUserId)) {
+          const meP = room.participants.get(authedUserId);
+          if (meP) meP.sessionId = ws.semcordSessionId;
           clearVoiceTimer(roomId, authedUserId);
           sendJson(ws, { type: 'voice_room_state', room: serializeVoiceRoom(room) });
         } else {
@@ -4550,16 +4658,14 @@ wss.on('connection', (ws, req) => {
         if (!msg.ciphertext || !msg.nonce) break;
         const ct = String(msg.ciphertext);
         if (ct.length > MAX_RTC_SIGNAL_BYTES) break;
-        const target = clients.get(to);
-        if (target && target.ws.readyState === 1) {
-          sendJson(target.ws, {
-            type: 'voice_rtc_signal',
-            roomId,
-            from: authedUserId,
-            ciphertext: ct,
-            nonce: String(msg.nonce),
-          });
-        }
+        const targetP = room.participants.get(to);
+        sendToUserSessionById(to, targetP?.sessionId || null, {
+          type: 'voice_rtc_signal',
+          roomId,
+          from: authedUserId,
+          ciphertext: ct,
+          nonce: String(msg.nonce),
+        });
         break;
       }
 
@@ -4576,7 +4682,16 @@ wss.on('connection', (ws, req) => {
         if (existingCall && existingCall.a !== authedUserId && existingCall.b !== authedUserId) {
           callId = randomHex(8);
         }
-        activeDmCalls.set(callId, { callId, a: authedUserId, b: to, accepted: false, createdAt: Date.now(), lastFrameAt: Date.now() });
+        activeDmCalls.set(callId, {
+          callId,
+          a: authedUserId,
+          aSessionId: ws.semcordSessionId,
+          b: to,
+          bSessionId: null,
+          accepted: false,
+          createdAt: Date.now(),
+          lastFrameAt: Date.now(),
+        });
         const delivered = enqueueOrDeliver(to, {
           type: 'call_incoming',
           callId,
@@ -4597,8 +4712,11 @@ wss.on('connection', (ws, req) => {
         const s = activeDmCalls.get(callId);
         if (!s || s.b !== authedUserId) break;
         s.accepted = true;
+        s.bSessionId = ws.semcordSessionId;
         s.lastFrameAt = Date.now();
-        enqueueOrDeliver(s.a, {
+        // Stop ringing on user's other devices (e.g., PC stops ringing when Phone accepts)
+        sendToUserSessions(authedUserId, { type: 'call_hangup', callId, from: authedUserId, reason: 'answered_elsewhere', ts: Date.now() }, ws);
+        sendToUserSessionById(s.a, s.aSessionId, {
           type: 'call_accepted',
           callId,
           from: authedUserId,
@@ -4617,6 +4735,7 @@ wss.on('connection', (ws, req) => {
         const peerId = s.a === authedUserId ? s.b : s.a;
         clearAllDmTimers(callId);
         activeDmCalls.delete(callId);
+        sendToUserSessions(authedUserId, { type: msg.type, callId, from: authedUserId, reason: 'ended_elsewhere', ts: Date.now() }, ws);
         enqueueOrDeliver(peerId, { type: msg.type, callId, from: authedUserId, reason: String(msg.reason || ''), ts: Date.now() });
         break;
       }
@@ -4627,9 +4746,11 @@ wss.on('connection', (ws, req) => {
         if (!s || (s.a !== authedUserId && s.b !== authedUserId)) {
           sendJson(ws, { type: 'call_hangup', callId, reason: 'call_not_found' });
         } else {
+          if (s.a === authedUserId) s.aSessionId = ws.semcordSessionId;
+          else s.bSessionId = ws.semcordSessionId;
           s.lastFrameAt = Date.now();
           const peerId = s.a === authedUserId ? s.b : s.a;
-          sendJson(ws, { type: 'call_alive', callId, peerOnline: Boolean(clients.get(peerId)?.ws?.readyState === 1) });
+          sendJson(ws, { type: 'call_alive', callId, peerOnline: getUserSessions(peerId).length > 0 });
         }
         break;
       }
@@ -4640,7 +4761,8 @@ wss.on('connection', (ws, req) => {
         if (!s || (s.a !== authedUserId && s.b !== authedUserId) || msg.candidate == null) break;
         if (JSON.stringify(msg.candidate).length > MAX_RTC_SIGNAL_BYTES) break;
         const peerId = s.a === authedUserId ? s.b : s.a;
-        enqueueOrDeliver(peerId, { type: 'call_ice', callId, from: authedUserId, candidate: msg.candidate });
+        const peerSessionId = s.a === authedUserId ? s.bSessionId : s.aSessionId;
+        sendToUserSessionById(peerId, peerSessionId, { type: 'call_ice', callId, from: authedUserId, candidate: msg.candidate });
         break;
       }
 
@@ -4656,19 +4778,22 @@ wss.on('connection', (ws, req) => {
       if (next <= 0) ipWsCounts.delete(clientIp); else ipWsCounts.set(clientIp, next);
     }
     if (!authedUserId) return;
-    const current = clients.get(authedUserId);
-    // CRITICAL race guard: never drop a newer authenticated socket!
-    if (current && current.ws !== ws) return;
-    if (current && current.ws === ws) {
-      clients.delete(authedUserId);
-      const prof = profiles.get(authedUserId);
+    const uid = authedUserId;
+    const closedSessionId = ws.semcordSessionId;
+    const remainingCount = unregisterUserSession(uid, ws);
+
+    if (remainingCount === 0) {
+      const prof = profiles.get(uid);
       if (prof) { prof.updatedAt = Date.now(); scheduleSave(); }
-      broadcastPresence(authedUserId);
+      broadcastPresence(uid);
     }
 
-    const uid = authedUserId;
     for (const [cid, s] of activeDmCalls.entries()) {
       if (s.a !== uid && s.b !== uid) continue;
+      // Only start disconnect timer if the closed socket was the one participating in this call!
+      const isCallSocket = (s.a === uid && (!s.aSessionId || s.aSessionId === closedSessionId)) ||
+        (s.b === uid && (!s.bSessionId || s.bSessionId === closedSessionId));
+      if (!isCallSocket && remainingCount > 0) continue;
       const peerId = s.a === uid ? s.b : s.a;
       const key = `${cid}:${uid}`;
       if (dmTimers.has(key)) continue;
@@ -4677,7 +4802,12 @@ wss.on('connection', (ws, req) => {
       }
       dmTimers.set(key, setTimeout(() => {
         dmTimers.delete(key);
-        if (clients.has(uid) || !activeDmCalls.has(cid)) return;
+        const curCall = activeDmCalls.get(cid);
+        if (!curCall) return;
+        const stillSameMissing = (curCall.a === uid && curCall.aSessionId === closedSessionId) ||
+          (curCall.b === uid && curCall.bSessionId === closedSessionId);
+        if (!stillSameMissing && getUserSessions(uid).length > 0) return;
+        if (getUserSessions(uid).some((sess) => sess.sessionId === (curCall.a === uid ? curCall.aSessionId : curCall.bSessionId))) return;
         clearAllDmTimers(cid);
         activeDmCalls.delete(cid);
         enqueueOrDeliver(peerId, { type: 'call_hangup', callId: cid, from: uid, reason: 'peer_disconnected', ts: Date.now() });
@@ -4685,12 +4815,18 @@ wss.on('connection', (ws, req) => {
     }
 
     for (const [rid, room] of voiceRooms.entries()) {
-      if (!room.participants.has(uid)) continue;
+      const p = room.participants.get(uid);
+      if (!p) continue;
+      // Only start voice grace timer if THIS closed socket was the one in the voice room!
+      if (p.sessionId && p.sessionId !== closedSessionId && remainingCount > 0) continue;
       const key = `${rid}:${uid}`;
       if (voiceTimers.has(key)) continue;
       voiceTimers.set(key, setTimeout(() => {
         voiceTimers.delete(key);
-        if (clients.has(uid)) return;
+        const curP = voiceRooms.get(rid)?.participants.get(uid);
+        if (!curP) return;
+        if (curP.sessionId && curP.sessionId !== closedSessionId) return;
+        if (getUserSessions(uid).some((sess) => sess.sessionId === curP.sessionId)) return;
         removeUserFromVoiceRoom(rid, uid);
       }, RECONNECT_GRACE_MS));
     }
@@ -4749,7 +4885,7 @@ setInterval(() => {
   for (const ws of wss.clients) {
     if (ws.isAlive === false) {
       ws.missedPongs = (ws.missedPongs || 0) + 1;
-      if (ws.missedPongs >= 2) { ws.terminate(); continue; }
+      if (ws.missedPongs >= 3) { ws.terminate(); continue; }
     } else {
       ws.missedPongs = 0;
     }
