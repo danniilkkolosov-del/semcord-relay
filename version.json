@@ -1,16 +1,16 @@
 {
-  "version": "1.2.2",
-  "build": 25,
-  "downloadUrl": "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.2.2/SemCord-Setup-1.2.2.exe",
-  "sha256": "655910aa821f4110d49e3cb8c3ca3bda199bb8b7e4eaa7401774886a855d397b",
-  "sizeBytes": 68263896,
-  "changelog": "Исправлен «замороженный экран» нажатий на Android, возвращена чистая панель управления ПК→ПК без лишних кнопок Android, починен QR-сканер, стабильность трансляции экрана, ввод текста ПК→телефон и копирование в буфер обмена.",
+  "version": "1.2.3",
+  "build": 26,
+  "downloadUrl": "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.2.3/SemCord-Setup-1.2.3.exe",
+  "sha256": "e9cd1e16b0924ce054aea035852fd7c01983ccdc01ab52c4f39756363c8cb6c2",
+  "sizeBytes": 68264653,
+  "changelog": "Исправлено подключение Android к серверу (авто-исцеление relayUrl), починен QR-вход на ПК с умным сжатием и копированием ID в 1 клик, заработала вкладка «Серверы» с плавными переходами, новые мобильные Настройки и градиентная иконка SemCord.",
   "android": {
-    "version": "1.2.2",
-    "build": 25,
-    "downloadUrl": "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.2.2/SemCord-1.2.2.apk",
-    "sha256": "6490605bc025b563311ec5f01c1a9583d939493a2ad8836048e7d78df717251f",
-    "sizeBytes": 3298425,
-    "changelog": "Исправлены нажатия на экране Android (удалён невидимый перехватчик касаний), починен QR-сканер и fallback камеры, убран риск зависания трансляции экрана, добавлен ввод с клавиатуры ПК, нативное копирование в буфер и прокрутка модалок под клавиатурой."
+    "version": "1.2.3",
+    "build": 26,
+    "downloadUrl": "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.2.3/SemCord-1.2.3.apk",
+    "sha256": "69f28d8058b8dfd4b8db0cf04234df14091c9228e399a9e3eae0ed377cb71d02",
+    "sizeBytes": 3301485,
+    "changelog": "Исправлено вечное «Переподключение...» на Android, заработала кнопка «Серверы» с плавными анимациями, новые красивые мобильные Настройки (как в Discord/Telegram), копирование ID в 1 клик и фирменная градиентная иконка приложения."
   }
 }
