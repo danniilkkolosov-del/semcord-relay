@@ -5,7 +5,7 @@ WORKDIR /app
 COPY --chown=node:node package.json ./
 RUN npm install --omit=dev && chown -R node:node /app
 
-COPY --chown=node:node server.mjs edgeTts.mjs ./
+COPY --chown=node:node server.mjs edgeTts.mjs version.json ./
 
 ENV PORT=7860
 ENV NODE_ENV=production
