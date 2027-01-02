@@ -1,16 +1,16 @@
 {
-  "version": "1.2.1",
-  "build": 24,
-  "downloadUrl": "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.2.1/SemCord-Setup-1.2.1.exe",
-  "sha256": "4e64fec22bcf7f42ea1f90d8d135560fcc254a1cff28e73403a81c520edd5d99",
-  "sizeBytes": 68263229,
-  "changelog": "Исправлен вылет при запуске на Android, налёт на статус-бар/вырез камеры (Android 7–16), стабильность звонков (AudioFocus + Bluetooth + fallback микрофона), плотные контрастные темы и защита от наложения иконок на узких экранах.",
+  "version": "1.2.2",
+  "build": 25,
+  "downloadUrl": "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.2.2/SemCord-Setup-1.2.2.exe",
+  "sha256": "655910aa821f4110d49e3cb8c3ca3bda199bb8b7e4eaa7401774886a855d397b",
+  "sizeBytes": 68263896,
+  "changelog": "Исправлен «замороженный экран» нажатий на Android, возвращена чистая панель управления ПК→ПК без лишних кнопок Android, починен QR-сканер, стабильность трансляции экрана, ввод текста ПК→телефон и копирование в буфер обмена.",
   "android": {
-    "version": "1.2.1",
-    "build": 24,
-    "downloadUrl": "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.2.1/SemCord-1.2.1.apk",
-    "sha256": "ccb1e2bd1c2908f513924eb581c4cb4cacf6f5171f0b04ee79fa82846ad6a7fc",
-    "sizeBytes": 3297393,
-    "changelog": "Исправлен вылет при запуске (undefined.trim), нативный Edge-to-Edge WindowInsets (Android 7–16), Bluetooth/AudioFocus, аппаратный шумодав по умолчанию (экономия батареи), самовосстановление Keystore, чистые контрастные темы и защита от наложения кнопок."
+    "version": "1.2.2",
+    "build": 25,
+    "downloadUrl": "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.2.2/SemCord-1.2.2.apk",
+    "sha256": "6490605bc025b563311ec5f01c1a9583d939493a2ad8836048e7d78df717251f",
+    "sizeBytes": 3298425,
+    "changelog": "Исправлены нажатия на экране Android (удалён невидимый перехватчик касаний), починен QR-сканер и fallback камеры, убран риск зависания трансляции экрана, добавлен ввод с клавиатуры ПК, нативное копирование в буфер и прокрутка модалок под клавиатурой."
   }
 }
