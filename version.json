@@ -7,10 +7,10 @@
   "changelog": "Android APK (3.1 МБ, оптимизация батареи), единые автообновления ПК+Android, облачный вход ID+пароль и QR, фоновые звонки, трансляция и двустороннее управление экраном ПК↔телефон, роль «Гл. админ» и бейджи платформ.",
   "android": {
     "version": "1.2.0",
-    "build": 22,
+    "build": 23,
     "downloadUrl": "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.2.0/SemCord-1.2.0.apk",
-    "sha256": "cdd0a15f24f5f8b1f740472d8567335951843f5fe977056d16a01060ceddff53",
-    "sizeBytes": 3290873,
+    "sha256": "746dc6d8ff024fd68b257216a1b0111f2acc5f54b6c3df3946704038c5825eed",
+    "sizeBytes": 3293885,
     "changelog": "Первый релиз SemCord для Android (3.1 МБ): Discord-дизайн, вход ID+пароль/QR, фоновые звонки в играх, трансляция экрана и двустороннее управление ПК↔телефон, автообновления APK, ультра-низкий расход батареи и ОЗУ."
   }
 }
