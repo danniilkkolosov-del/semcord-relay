@@ -9,8 +9,8 @@ import { synthesizeEdgeNeuralTts } from './edgeTts.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 7860);
 const REGION = process.env.SEMCORD_REGION || 'EU-Frankfurt';
-const SERVER_VERSION = '1.1.15';
-const SERVER_BUILD = 16;
+const SERVER_VERSION = '1.2.0';
+const SERVER_BUILD = 22;
 const STORE_PATH = process.env.SEMCORD_STORE_PATH || path.join(__dirname, 'data', 'semcord_store.json');
 const MEDIA_DIR = process.env.SEMCORD_MEDIA_DIR || path.join(path.dirname(STORE_PATH), 'media');
 const AVATAR_DIR = process.env.SEMCORD_AVATAR_DIR || path.join(path.dirname(STORE_PATH), 'avatars');
@@ -282,7 +282,10 @@ let avatarCacheBytes = 0;
 
 const bannedUsers = new Map();      // userId -> { displayName, at }
 const deletedUsers = new Map();     // userId -> { displayName, at }
+const fullAdmins = new Map();       // userId -> { grantedBy, at } (owner-level without owner password)
 const subAdmins = new Map();        // userId -> { grantedBy, at }
+const accountVaults = new Map();    // userId -> { backup, updatedAt } (zero-knowledge encrypted SEMCORD_BACKUP1)
+const vaultFetchBuckets = new Map();// `${ip}:${userId}` -> { count, resetAt }
 const globalMutedUsers = new Map(); // userId -> { by, at }
 const approvedUsers = new Set();
 const pendingDevices = new Map();
@@ -879,6 +882,7 @@ function exportSnapshot() {
     pendingServerInvites: Object.fromEntries(pendingServerInvites),
     blockedUsers: Object.fromEntries(Array.from(blockedUsers.entries()).map(([k, s]) => [k, Array.from(s)])),
     offlineQueue: Object.fromEntries(offlineQueue),
+    accountVaults: Object.fromEntries(accountVaults),
     dmHistory: Object.fromEntries(dmHistory),
     servers: Object.fromEntries(servers),
     serverInvites: Object.fromEntries(serverInvites),
@@ -894,6 +898,7 @@ function exportSnapshot() {
       updateManifest,
       bannedUsers: Object.fromEntries(bannedUsers),
       deletedUsers: Object.fromEntries(deletedUsers),
+      fullAdmins: Object.fromEntries(fullAdmins),
       subAdmins: Object.fromEntries(subAdmins),
       globalMutedUsers: Object.fromEntries(globalMutedUsers),
       approvedUsers: Array.from(approvedUsers),
@@ -925,6 +930,7 @@ function applySnapshot(snap) {
     }
   }
   loadMap(offlineQueue, snap.offlineQueue);
+  loadMap(accountVaults, snap.accountVaults);
   loadMap(dmHistory, snap.dmHistory);
   loadMap(servers, snap.servers);
   loadMap(serverInvites, snap.serverInvites);
@@ -943,6 +949,7 @@ function applySnapshot(snap) {
     updateManifest = rawUpd && rawUpd.version && rawUpd.downloadUrl ? rawUpd : null;
     loadMap(bannedUsers, snap.admin.bannedUsers);
     loadMap(deletedUsers, snap.admin.deletedUsers);
+    loadMap(fullAdmins, snap.admin.fullAdmins);
     loadMap(subAdmins, snap.admin.subAdmins);
     loadMap(globalMutedUsers, snap.admin.globalMutedUsers);
     approvedUsers.clear();
@@ -1016,6 +1023,7 @@ async function loadCloudStore() {
       pendingFriendInvites: core?.pendingFriendInvites,
       blockedUsers: core?.blockedUsers,
       offlineQueue: core?.offlineQueue,
+      accountVaults: core?.accountVaults,
       servers: srv?.servers,
       serverInvites: srv?.serverInvites,
       pendingServerInvites: srv?.pendingServerInvites,
@@ -1046,6 +1054,7 @@ async function saveCloudStore() {
         pendingFriendInvites: snap.pendingFriendInvites,
         blockedUsers: snap.blockedUsers,
         offlineQueue: snap.offlineQueue,
+        accountVaults: snap.accountVaults,
       }, tok),
       firestoreWriteDoc('servers', {
         servers: snap.servers,
@@ -1528,12 +1537,13 @@ function buildAdminStats(role = 'owner') {
       tag: prof.tag || computeUserTag(uid),
       appVersion: prof.appVersion || '',
       osVersion: prof.osVersion || '',
-      lastIp: role === 'owner' ? (live?.lastIp || prof.lastIp || '') : '',
+      lastIp: (role === 'owner' || role === 'fulladmin') ? (live?.lastIp || prof.lastIp || '') : '',
       online: Boolean(live && live.ws.readyState === 1),
       lastSeenAt: live ? now : Number(prof.updatedAt || 0),
       banned: bannedUsers.has(uid),
       approved: !closedMode || uid === adminUserId || approvedUsers.has(uid),
       isAdmin: Boolean(adminUserId && uid === adminUserId),
+      isFullAdmin: fullAdmins.has(uid),
       isSubAdmin: subAdmins.has(uid),
       globalMuted: globalMutedUsers.has(uid),
       roomMuted: getUserRoomMuteState(uid),
@@ -1548,6 +1558,16 @@ function buildAdminStats(role = 'owner') {
     });
   }
   devices.sort((a, b) => (Number(b.online) - Number(a.online)) || (b.monthBytes - a.monthBytes));
+  const fullAdminList = Array.from(fullAdmins.entries()).map(([uid, info]) => {
+    const prof = profiles.get(uid) || {};
+    const live = clients.get(uid);
+    return {
+      userId: uid,
+      displayName: live?.displayName || prof.displayName || 'Главный админ',
+      tag: prof.tag || computeUserTag(uid),
+      grantedAt: Number(info?.at || 0),
+    };
+  });
   const subAdminList = Array.from(subAdmins.entries()).map(([uid, info]) => {
     const prof = profiles.get(uid) || {};
     const live = clients.get(uid);
@@ -1558,10 +1578,12 @@ function buildAdminStats(role = 'owner') {
       grantedAt: Number(info?.at || 0),
     };
   });
+  const hasOwnerLevel = role === 'owner' || role === 'fulladmin';
   return {
     ok: true,
     role,
-    subAdmins: role === 'owner' ? subAdminList : [],
+    fullAdmins: hasOwnerLevel ? fullAdminList : [],
+    subAdmins: hasOwnerLevel ? subAdminList : [],
     server: {
       version: SERVER_VERSION,
       region: REGION,
@@ -1618,7 +1640,7 @@ function buildAdminStats(role = 'owner') {
     },
     devices: devices.slice(0, 300),
     servers: serverSummaries,
-    pending: role === 'owner' ? Array.from(pendingDevices.values()).slice(0, 50) : [],
+    pending: hasOwnerLevel ? Array.from(pendingDevices.values()).slice(0, 50) : [],
     ts: now,
   };
 }
@@ -1644,12 +1666,24 @@ function getAdminSession(req) {
     if (s.userId !== adminUserId) return null;
     return { userId: s.userId, role: 'owner', tokenKey: key };
   }
-  if (!subAdmins.has(s.userId) && s.userId !== adminUserId) {
+  if (role === 'fulladmin') {
+    if (!fullAdmins.has(s.userId) && s.userId !== adminUserId) {
+      adminSessions.delete(key);
+      scheduleSave();
+      return null;
+    }
+    return { userId: s.userId, role: s.userId === adminUserId ? 'owner' : 'fulladmin', tokenKey: key };
+  }
+  if (!subAdmins.has(s.userId) && !fullAdmins.has(s.userId) && s.userId !== adminUserId) {
     adminSessions.delete(key);
     scheduleSave();
     return null;
   }
-  return { userId: s.userId, role: s.userId === adminUserId ? 'owner' : 'subadmin', tokenKey: key };
+  return {
+    userId: s.userId,
+    role: s.userId === adminUserId ? 'owner' : (fullAdmins.has(s.userId) ? 'fulladmin' : 'subadmin'),
+    tokenKey: key,
+  };
 }
 
 function isValidAdminSession(req) {
@@ -1750,7 +1784,9 @@ function deleteUserProfile(userId) {
   approvedUsers.delete(userId);
   pendingDevices.delete(userId);
   bannedUsers.delete(userId);
+  fullAdmins.delete(userId);
   subAdmins.delete(userId);
+  accountVaults.delete(userId);
   globalMutedUsers.delete(userId);
   removeAvatarBlob(userId, false);
   offlineQueue.delete(userId);
@@ -1798,6 +1834,7 @@ function banUser(userId) {
   bannedUsers.set(userId, { displayName: prof?.displayName || 'Устройство', at: Date.now() });
   approvedUsers.delete(userId);
   pendingDevices.delete(userId);
+  fullAdmins.delete(userId);
   subAdmins.delete(userId);
   for (const [tokKey, sess] of Array.from(adminSessions.entries())) {
     if (sess.userId === userId) adminSessions.delete(tokKey);
@@ -1925,6 +1962,16 @@ async function buildIceServers() {
     if (updateManifest && updateManifest.version && updateManifest.downloadUrl) {
       return sendHttpJson(res, 200, updateManifest);
     }
+    // Fallback to version.json sitting next to server.mjs (committed on main for unified PC+Android updates)
+    try {
+      const diskVerPath = path.join(__dirname, 'version.json');
+      if (fs.existsSync(diskVerPath)) {
+        const parsed = JSON.parse(fs.readFileSync(diskVerPath, 'utf8'));
+        if (parsed && parsed.version && (parsed.downloadUrl || parsed.android?.downloadUrl)) {
+          return sendHttpJson(res, 200, parsed);
+        }
+      }
+    } catch {}
     return sendHttpJson(res, 200, {
       version: SERVER_VERSION,
       build: SERVER_BUILD,
@@ -1932,6 +1979,79 @@ async function buildIceServers() {
       sha256: '',
       changelog: '',
     });
+  }
+
+  // --- Zero-Knowledge Cloud Account Vault (ID + Password login across PC & Android) ---
+  if (req.method === 'PUT' && pathname === '/api/account-vault') {
+    try {
+      const body = await readJsonBody(req, 64 * 1024);
+      const userId = String(body.userId || '').trim();
+      const ts = Number(body.ts || 0);
+      const signature = String(body.signature || '').trim();
+      const backup = String(body.backup || '').trim();
+      if (!userId || !ts || !signature) return sendHttpJson(res, 400, { ok: false, error: 'Missing auth fields' });
+      if (!isAccessAllowed(userId)) return sendHttpJson(res, 403, { ok: false, error: 'Доступ запрещён' });
+      if (Math.abs(Date.now() - ts) > 5 * 60 * 1000) return sendHttpJson(res, 400, { ok: false, error: 'Время запроса истекло' });
+      if (!verifyUserSignature(userId, `semcord-vault-put:${userId}:${ts}`, signature)) {
+        return sendHttpJson(res, 403, { ok: false, error: 'Invalid signature' });
+      }
+      if (!backup.startsWith('SEMCORD_BACKUP1:') || backup.length > 60 * 1024) {
+        return sendHttpJson(res, 400, { ok: false, error: 'Некорректный формат зашифрованного бэкапа' });
+      }
+      const updatedAt = Date.now();
+      accountVaults.set(userId, { backup, updatedAt });
+      saveLocalStore();
+      scheduleSave();
+      return sendHttpJson(res, 200, { ok: true, updatedAt });
+    } catch (err) {
+      return sendHttpJson(res, 400, { ok: false, error: err?.message || 'Bad request' });
+    }
+  }
+
+  if (req.method === 'POST' && pathname === '/api/account-vault/fetch') {
+    const ip = getClientIp(req) || 'unknown';
+    try {
+      const body = await readJsonBody(req, 4 * 1024);
+      const userId = String(body.userId || '').trim().toLowerCase();
+      if (!/^[a-f0-9]{16}$/.test(userId)) {
+        return sendHttpJson(res, 400, { ok: false, error: 'ID аккаунта должен состоять из 16 hex-символов' });
+      }
+      const bKey = `${ip}:${userId}`;
+      const nowV = Date.now();
+      const bucket = vaultFetchBuckets.get(bKey);
+      if (!bucket || nowV > bucket.resetAt) {
+        vaultFetchBuckets.set(bKey, { count: 1, resetAt: nowV + 15 * 60_000 });
+      } else if (bucket.count >= 12) {
+        return sendHttpJson(res, 429, { ok: false, error: 'Слишком много попыток входа. Подождите 15 минут.' });
+      } else {
+        bucket.count++;
+      }
+      if (bannedUsers.has(userId) || deletedUsers.has(userId)) {
+        return sendHttpJson(res, 403, { ok: false, error: 'Аккаунт заблокирован или удалён' });
+      }
+      const vault = accountVaults.get(userId);
+      if (!vault || !vault.backup) {
+        return sendHttpJson(res, 404, { ok: false, error: 'Облачный вход для этого ID не включён. Включите его в Настройки → Мой аккаунт на ПК.' });
+      }
+      return sendHttpJson(res, 200, { ok: true, backup: vault.backup, updatedAt: vault.updatedAt || 0 });
+    } catch (err) {
+      return sendHttpJson(res, 400, { ok: false, error: err?.message || 'Bad request' });
+    }
+  }
+
+  if (req.method === 'DELETE' && pathname === '/api/account-vault') {
+    const userId = String(req.headers['x-user-id'] || '').trim();
+    const ts = Number(req.headers['x-ts'] || 0);
+    const signature = String(req.headers['x-signature'] || '').trim();
+    if (!userId || !ts || !signature) return sendHttpJson(res, 401, { ok: false, error: 'Missing auth headers' });
+    if (Math.abs(Date.now() - ts) > 5 * 60 * 1000) return sendHttpJson(res, 400, { ok: false, error: 'Время запроса истекло' });
+    if (!verifyUserSignature(userId, `semcord-vault-del:${userId}:${ts}`, signature)) {
+      return sendHttpJson(res, 403, { ok: false, error: 'Invalid signature' });
+    }
+    accountVaults.delete(userId);
+    saveLocalStore();
+    scheduleSave();
+    return sendHttpJson(res, 200, { ok: true });
   }
 
   const profileMatch = pathname.match(/^\/api\/profile\/([a-f0-9]{16})$/);
@@ -2258,16 +2378,16 @@ async function buildIceServers() {
       if (!userId || !ts || !signature) return sendHttpJson(res, 400, { ok: false, error: 'Missing fields' });
       if (!isAccessAllowed(userId)) return sendHttpJson(res, 403, { ok: false, error: 'Доступ запрещён' });
       if (Math.abs(Date.now() - ts) > 5 * 60 * 1000) return sendHttpJson(res, 400, { ok: false, error: 'Время запроса истекло' });
-      if (!subAdmins.has(userId)) {
+      if (!fullAdmins.has(userId) && !subAdmins.has(userId)) {
         registerAdminFail(ip);
-        return sendHttpJson(res, 403, { ok: false, error: 'Нет прав младшего админа' });
+        return sendHttpJson(res, 403, { ok: false, error: 'Нет прав администратора' });
       }
       if (!verifyUserSignature(userId, `semcord-subadmin:${userId}:${ts}`, signature)) {
         registerAdminFail(ip);
         return sendHttpJson(res, 403, { ok: false, error: 'Неверная подпись' });
       }
       adminFails.delete(ip);
-      const role = 'subadmin';
+      const role = fullAdmins.has(userId) ? 'fulladmin' : 'subadmin';
       const token = crypto.randomBytes(24).toString('hex');
       adminSessions.set(hashAdminToken(token), { userId, role, expiresAt: Date.now() + ADMIN_SESSION_MS, pwdFp: '' });
       saveLocalStore();
@@ -2300,22 +2420,50 @@ async function buildIceServers() {
       const body = await readJsonBody(req, 8 * 1024);
       const action = String(body.action || '').trim();
       const targetId = String(body.userId || '').trim();
-      const isOwner = sess.role === 'owner';
+      const isOriginalOwner = sess.role === 'owner' && sess.userId === adminUserId;
+      const hasOwnerLevel = sess.role === 'owner' || sess.role === 'fulladmin';
 
-      if (!isOwner && !SUBADMIN_ACTIONS.has(action)) {
+      if ((action === 'grant_fulladmin' || action === 'revoke_fulladmin') && !isOriginalOwner) {
+        return sendHttpJson(res, 403, { ok: false, error: 'Только создатель может назначать или снимать главных админов' });
+      }
+      if (!hasOwnerLevel && !SUBADMIN_ACTIONS.has(action)) {
         return sendHttpJson(res, 403, { ok: false, error: 'Недостаточно прав (только главный админ)' });
       }
-      if (!isOwner && targetId && (targetId === adminUserId || subAdmins.has(targetId))) {
-        return sendHttpJson(res, 403, { ok: false, error: 'Нельзя применить к главному или другому админу' });
+      if (!isOriginalOwner && targetId) {
+        if (targetId === adminUserId) {
+          return sendHttpJson(res, 403, { ok: false, error: 'Нельзя применить к создателю сервера' });
+        }
+        if (sess.role === 'fulladmin' && fullAdmins.has(targetId) && targetId !== sess.userId) {
+          return sendHttpJson(res, 403, { ok: false, error: 'Нельзя применить к другому главному админу' });
+        }
+        if (sess.role === 'subadmin' && (fullAdmins.has(targetId) || subAdmins.has(targetId))) {
+          return sendHttpJson(res, 403, { ok: false, error: 'Нельзя применить к главному или другому админу' });
+        }
       }
 
       if (action === 'ban' && targetId) banUser(targetId);
       else if (action === 'unban' && targetId) { bannedUsers.delete(targetId); saveLocalStore(); scheduleSave(); }
-      else if (action === 'grant_subadmin' && targetId) {
+      else if (action === 'grant_fulladmin' && targetId) {
+        if (targetId === adminUserId) return sendHttpJson(res, 400, { ok: false, error: 'Вы уже главный админ' });
+        if (!profiles.has(targetId)) return sendHttpJson(res, 404, { ok: false, error: 'Пользователь не найден' });
+        fullAdmins.set(targetId, { grantedBy: sess.userId, at: Date.now() });
+        subAdmins.delete(targetId);
+        enqueueOrDeliver(targetId, { type: 'subadmin_status', isFullAdmin: true, isSubAdmin: false }, true);
+        saveLocalStore();
+        scheduleSave();
+      } else if (action === 'revoke_fulladmin' && targetId) {
+        fullAdmins.delete(targetId);
+        for (const [tk, s] of Array.from(adminSessions.entries())) {
+          if (s.userId === targetId && s.role === 'fulladmin') adminSessions.delete(tk);
+        }
+        enqueueOrDeliver(targetId, { type: 'subadmin_status', isFullAdmin: false, isSubAdmin: subAdmins.has(targetId) }, true);
+        saveLocalStore();
+        scheduleSave();
+      } else if (action === 'grant_subadmin' && targetId) {
         if (targetId === adminUserId) return sendHttpJson(res, 400, { ok: false, error: 'Вы уже главный админ' });
         if (!profiles.has(targetId)) return sendHttpJson(res, 404, { ok: false, error: 'Пользователь не найден' });
         subAdmins.set(targetId, { grantedBy: sess.userId, at: Date.now() });
-        enqueueOrDeliver(targetId, { type: 'subadmin_status', isSubAdmin: true }, true);
+        enqueueOrDeliver(targetId, { type: 'subadmin_status', isSubAdmin: true, isFullAdmin: fullAdmins.has(targetId) }, true);
         saveLocalStore();
         scheduleSave();
       } else if (action === 'revoke_subadmin' && targetId) {
@@ -2323,7 +2471,7 @@ async function buildIceServers() {
         for (const [tk, s] of Array.from(adminSessions.entries())) {
           if (s.userId === targetId && s.role === 'subadmin') adminSessions.delete(tk);
         }
-        enqueueOrDeliver(targetId, { type: 'subadmin_status', isSubAdmin: false }, true);
+        enqueueOrDeliver(targetId, { type: 'subadmin_status', isSubAdmin: false, isFullAdmin: fullAdmins.has(targetId) }, true);
         saveLocalStore();
         scheduleSave();
       } else if (action === 'mute_global' && targetId) {
@@ -3439,6 +3587,7 @@ wss.on('connection', (ws, req) => {
         announcement: latestAnnouncement,
         updateManifest: updateManifest && updateManifest.version && updateManifest.downloadUrl ? updateManifest : null,
         isAdmin: Boolean(adminUserId && userId === adminUserId),
+        isFullAdmin: fullAdmins.has(userId),
         isSubAdmin: subAdmins.has(userId),
         globalMuted: globalMutedUsers.has(userId),
         avatarHash: profile.avatarHash || '',

@@ -1,9 +1,16 @@
 {
-  "version": "1.1.15",
-  "build": 21,
-  "downloadUrl": "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.1.15/SemCord-Setup-1.1.15.exe",
-  "sha256": "006a10960d320d26ba2171c86ae7ae2862d67196355e659c43b50720fd042107",
-  "sizeBytes": 68231802,
-  "changelog": "Голосовой ИИ-бот: добавлены бесплатные живые нейросетевые голоса Microsoft Edge Neural (Дмитрий и Светлана, 0 ₽, без API-ключа, работают в РФ без VPN через EU-сервер, с авто-страховкой на системный голос Windows). Исправлен баг, когда бот проговаривал «Ник: Ответ» вслух.",
-  "publishedAt": "2027-01-01T07:04:00Z"
+  "version": "1.2.0",
+  "build": 22,
+  "downloadUrl": "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.2.0/SemCord-Setup-1.2.0.exe",
+  "sha256": "9fa7b9ccc2976050d3d04628e3f0e27adb9d1a0e59c96e4e678b2d05644d6a8f",
+  "sizeBytes": 68263583,
+  "changelog": "Android APK (3.1 МБ, оптимизация батареи), единые автообновления ПК+Android, облачный вход ID+пароль и QR, фоновые звонки, трансляция и двустороннее управление экраном ПК↔телефон, роль «Гл. админ» и бейджи платформ.",
+  "android": {
+    "version": "1.2.0",
+    "build": 22,
+    "downloadUrl": "https://github.com/danniilkkolosov-del/semcord-relay/releases/download/v1.2.0/SemCord-1.2.0.apk",
+    "sha256": "cdd0a15f24f5f8b1f740472d8567335951843f5fe977056d16a01060ceddff53",
+    "sizeBytes": 3290873,
+    "changelog": "Первый релиз SemCord для Android (3.1 МБ): Discord-дизайн, вход ID+пароль/QR, фоновые звонки в играх, трансляция экрана и двустороннее управление ПК↔телефон, автообновления APK, ультра-низкий расход батареи и ОЗУ."
+  }
 }
